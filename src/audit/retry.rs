@@ -199,6 +199,7 @@ mod tests {
         assert_eq!(config.calculate_delay(0), Duration::from_millis(100));
         assert_eq!(config.calculate_delay(1), Duration::from_millis(200));
         assert_eq!(config.calculate_delay(2), Duration::from_millis(400));
+        assert_eq!(config.calculate_delay(3), Duration::from_millis(800));
     }
 
     #[test]
