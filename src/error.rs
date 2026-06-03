@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 #[derive(Error, Debug)]
-pub enum ApiForgError {
+pub enum ApiForgeError {
     #[error("Configuration error: {0}")]
     Config(String),
 
@@ -174,4 +174,4 @@ pub enum GitHubError {
     ApiError(String),
 }
 
-pub type Result<T> = std::result::Result<T, ApiForgError>;
+pub type Result<T> = std::result::Result<T, ApiForgeError>;

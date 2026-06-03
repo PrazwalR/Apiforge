@@ -1,4 +1,4 @@
-use crate::error::{ApiForgError, Result};
+use crate::error::{ApiForgeError, Result};
 use semver::Version;
 use std::str::FromStr;
 
@@ -10,14 +10,14 @@ pub enum BumpType {
 }
 
 impl FromStr for BumpType {
-    type Err = ApiForgError;
+    type Err = ApiForgeError;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "major" => Ok(BumpType::Major),
             "minor" => Ok(BumpType::Minor),
             "patch" => Ok(BumpType::Patch),
-            _ => Err(ApiForgError::InvalidVersion(format!(
+            _ => Err(ApiForgeError::InvalidVersion(format!(
                 "Invalid bump type: {}. Must be one of: major, minor, patch",
                 s
             ))),
@@ -38,7 +38,7 @@ impl std::fmt::Display for BumpType {
 pub fn parse_version(version: &str) -> Result<Version> {
     let clean_version = version.trim_start_matches('v');
     Version::parse(clean_version).map_err(|e| {
-        ApiForgError::InvalidVersion(format!("Failed to parse version '{}': {}", version, e))
+        ApiForgeError::InvalidVersion(format!("Failed to parse version '{}': {}", version, e))
     })
 }
 

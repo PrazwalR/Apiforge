@@ -77,7 +77,7 @@ impl AuditStore {
         // Ensure audit path exists before opening sled.
         if !path.exists() {
             std::fs::create_dir_all(path).map_err(|e| {
-                crate::error::ApiForgError::Audit(format!(
+                crate::error::ApiForgeError::Audit(format!(
                     "Failed to create audit directory {:?}: {}",
                     path, e
                 ))
@@ -93,7 +93,7 @@ impl AuditStore {
     pub fn record(&self, record: &ReleaseRecord) -> crate::error::Result<()> {
         let key = format!("{}_{}", record.timestamp, record.id);
         let value = serde_json::to_vec(record).map_err(|e| {
-            crate::error::ApiForgError::Audit(format!("Failed to serialize record: {}", e))
+            crate::error::ApiForgeError::Audit(format!("Failed to serialize record: {}", e))
         })?;
 
         retry::with_sled_retry(&self.retry_config, "Write audit record", || {
@@ -130,7 +130,7 @@ impl AuditStore {
                 break;
             }
             let record: ReleaseRecord = serde_json::from_slice(&value).map_err(|e| {
-                crate::error::ApiForgError::Audit(format!(
+                crate::error::ApiForgeError::Audit(format!(
                     "Failed to deserialize record for key {:?}: {}",
                     key, e
                 ))
@@ -304,7 +304,7 @@ impl AuditStore {
                 Ok::<_, sled::Error>(keys)
             })
             .map_err(|e| {
-                crate::error::ApiForgError::Audit(format!("Failed to scan records: {}", e))
+                crate::error::ApiForgeError::Audit(format!("Failed to scan records: {}", e))
             })?;
 
         for key in keys_to_delete {

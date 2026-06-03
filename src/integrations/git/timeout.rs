@@ -42,7 +42,7 @@ impl GitTimeoutConfig {
 #[derive(Debug)]
 pub enum TimeoutError {
     Timeout(Duration),
-    GitError(crate::error::ApiForgError),
+    GitError(crate::error::ApiForgeError),
     JoinError(tokio::task::JoinError),
 }
 
@@ -129,9 +129,9 @@ where
 }
 
 /// Check if a timeout error is retryable (only network timeouts are retryable)
-pub fn is_timeout_retryable(err: &crate::error::ApiForgError) -> bool {
+pub fn is_timeout_retryable(err: &crate::error::ApiForgeError) -> bool {
     match err {
-        crate::error::ApiForgError::Git(git_err) => {
+        crate::error::ApiForgeError::Git(git_err) => {
             let msg = git_err.to_string().to_lowercase();
             // Retry on timeout-related errors
             msg.contains("timeout")
@@ -144,8 +144,8 @@ pub fn is_timeout_retryable(err: &crate::error::ApiForgError) -> bool {
     }
 }
 
-/// Convert TimeoutError to ApiForgError
-impl From<TimeoutError> for crate::error::ApiForgError {
+/// Convert TimeoutError to ApiForgeError
+impl From<TimeoutError> for crate::error::ApiForgeError {
     fn from(err: TimeoutError) -> Self {
         match err {
             TimeoutError::Timeout(d) => GitError::GitOperation(format!(

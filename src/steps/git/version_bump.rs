@@ -1,5 +1,5 @@
 use crate::config::Language;
-use crate::error::{ApiForgError, Result};
+use crate::error::{ApiForgeError, Result};
 use crate::integrations::git::GitRepo;
 use crate::steps::{Step, StepContext, StepOutput};
 use crate::utils::version::read_version;
@@ -28,7 +28,7 @@ impl VersionBumpStep {
         let content = fs::read_to_string(path)?;
         let mut doc: toml_edit::DocumentMut = content
             .parse()
-            .map_err(|e| ApiForgError::Config(format!("Failed to parse Cargo.toml: {}", e)))?;
+            .map_err(|e| ApiForgeError::Config(format!("Failed to parse Cargo.toml: {}", e)))?;
 
         doc["package"]["version"] = toml_edit::value(new_version);
 
@@ -39,12 +39,12 @@ impl VersionBumpStep {
     fn write_node_version(path: &PathBuf, new_version: &str) -> Result<()> {
         let content = fs::read_to_string(path)?;
         let mut json: serde_json::Value = serde_json::from_str(&content)
-            .map_err(|e| ApiForgError::Config(format!("Failed to parse package.json: {}", e)))?;
+            .map_err(|e| ApiForgeError::Config(format!("Failed to parse package.json: {}", e)))?;
 
         json["version"] = serde_json::Value::String(new_version.to_string());
 
         let pretty = serde_json::to_string_pretty(&json).map_err(|e| {
-            ApiForgError::Serialization(format!("Failed to serialize package.json: {}", e))
+            ApiForgeError::Serialization(format!("Failed to serialize package.json: {}", e))
         })?;
         fs::write(path, format!("{}\n", pretty))?;
         Ok(())
@@ -54,7 +54,7 @@ impl VersionBumpStep {
         let content = fs::read_to_string(path)?;
         let mut doc: toml_edit::DocumentMut = content
             .parse()
-            .map_err(|e| ApiForgError::Config(format!("Failed to parse pyproject.toml: {}", e)))?;
+            .map_err(|e| ApiForgeError::Config(format!("Failed to parse pyproject.toml: {}", e)))?;
 
         // Try to set in tool.poetry.version first
         if doc.get("tool").and_then(|t| t.get("poetry")).is_some() {
@@ -63,7 +63,7 @@ impl VersionBumpStep {
             // Otherwise try project.version (PEP 621)
             doc["project"]["version"] = toml_edit::value(new_version);
         } else {
-            return Err(ApiForgError::Config(
+            return Err(ApiForgeError::Config(
                 "Could not find version location in pyproject.toml (expected tool.poetry or project section)".to_string()
             ));
         }
@@ -164,7 +164,7 @@ impl VersionBumpStep {
         }
 
         if !found {
-            return Err(ApiForgError::Config(
+            return Err(ApiForgeError::Config(
                 "Could not find project version to update in pom.xml".to_string(),
             ));
         }
@@ -204,7 +204,7 @@ impl Step for VersionBumpStep {
     async fn validate(&self, ctx: &StepContext) -> Result<()> {
         let path = self.get_version_file_path(ctx)?;
         if !path.exists() {
-            return Err(ApiForgError::Config(format!(
+            return Err(ApiForgeError::Config(format!(
                 "Version file not found: {}",
                 path.display()
             )));
@@ -223,7 +223,7 @@ impl Step for VersionBumpStep {
             let mut guard = self
                 .original_content
                 .write()
-                .map_err(|_| ApiForgError::StepFailed("Failed to acquire lock".to_string()))?;
+                .map_err(|_| ApiForgeError::StepFailed("Failed to acquire lock".to_string()))?;
             *guard = Some((path.clone(), original));
         }
 
@@ -302,7 +302,7 @@ impl Step for VersionBumpStep {
             let guard = self
                 .original_content
                 .read()
-                .map_err(|_| ApiForgError::StepFailed("Failed to acquire lock".to_string()))?;
+                .map_err(|_| ApiForgeError::StepFailed("Failed to acquire lock".to_string()))?;
 
             if let Some((ref path, ref content)) = *guard {
                 fs::write(path, content)?;

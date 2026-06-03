@@ -238,7 +238,7 @@ impl Step for ChangelogStep {
         let repo = GitRepo::open()?;
         let path = self.get_changelog_path()?;
         let rel_path = path.strip_prefix(repo.root_path()).map_err(|_| {
-            crate::error::ApiForgError::Config("Invalid changelog path".to_string())
+            crate::error::ApiForgeError::Config("Invalid changelog path".to_string())
         })?;
         repo.checkout_file(rel_path)?;
         tracing::info!("Rolled back changelog changes");

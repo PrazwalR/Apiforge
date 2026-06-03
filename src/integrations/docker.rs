@@ -111,7 +111,7 @@ impl DockerClient {
                     }
                 }
             }
-            Ok::<(), crate::error::ApiForgError>(())
+            Ok::<(), crate::error::ApiForgeError>(())
         }
         .await;
 

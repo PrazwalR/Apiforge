@@ -133,7 +133,7 @@ pub fn with_sled_retry<T, F>(
     config: &AuditRetryConfig,
     operation_name: &str,
     mut operation: F,
-) -> Result<T, crate::error::ApiForgError>
+) -> Result<T, crate::error::ApiForgeError>
 where
     F: FnMut() -> Result<T, sled::Error>,
 {
@@ -158,7 +158,7 @@ where
                             e
                         );
                     }
-                    return Err(crate::error::ApiForgError::Audit(format!(
+                    return Err(crate::error::ApiForgeError::Audit(format!(
                         "{} failed: {}",
                         operation_name, e
                     )));
@@ -180,7 +180,7 @@ where
         }
     }
 
-    Err(crate::error::ApiForgError::Audit(format!(
+    Err(crate::error::ApiForgeError::Audit(format!(
         "{} failed: {}",
         operation_name,
         last_error.expect("Retry loop should have set last_error")

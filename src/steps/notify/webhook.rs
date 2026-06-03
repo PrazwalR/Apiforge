@@ -1,4 +1,4 @@
-use crate::error::{ApiForgError, Result};
+use crate::error::{ApiForgeError, Result};
 use crate::steps::{Step, StepContext, StepOutput};
 use crate::utils::TemplateEngine;
 use async_trait::async_trait;
@@ -31,7 +31,7 @@ impl WebhookNotifyStep {
             .notifications
             .as_ref()
             .and_then(|n| n.webhook.as_ref())
-            .ok_or_else(|| ApiForgError::Config("Webhook configuration missing".to_string()))?;
+            .ok_or_else(|| ApiForgeError::Config("Webhook configuration missing".to_string()))?;
 
         // Build template context
         let mut template_ctx = HashMap::new();
@@ -74,12 +74,12 @@ impl WebhookNotifyStep {
                 .send()
                 .await
         }
-        .map_err(|e| ApiForgError::StepFailed(format!("Webhook request failed: {}", e)))?;
+        .map_err(|e| ApiForgeError::StepFailed(format!("Webhook request failed: {}", e)))?;
 
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Err(ApiForgError::StepFailed(format!(
+            return Err(ApiForgeError::StepFailed(format!(
                 "Webhook returned error {}: {}",
                 status, body
             )));
@@ -107,7 +107,7 @@ impl Step for WebhookNotifyStep {
             .and_then(|n| n.webhook.as_ref());
 
         if webhook.is_none() {
-            return Err(ApiForgError::Config(
+            return Err(ApiForgeError::Config(
                 "Webhook configuration missing".to_string(),
             ));
         }

@@ -1,4 +1,4 @@
-use crate::error::{ApiForgError, Result};
+use crate::error::{ApiForgeError, Result};
 use crate::steps::{Step, StepContext, StepOutput};
 use crate::utils::TemplateEngine;
 use async_trait::async_trait;
@@ -39,12 +39,12 @@ impl SlackNotifyStep {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| ApiForgError::StepFailed(format!("Slack request failed: {}", e)))?;
+            .map_err(|e| ApiForgeError::StepFailed(format!("Slack request failed: {}", e)))?;
 
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Err(ApiForgError::StepFailed(format!(
+            return Err(ApiForgeError::StepFailed(format!(
                 "Slack returned error {}: {}",
                 status, body
             )));
@@ -69,7 +69,7 @@ impl Step for SlackNotifyStep {
         let slack = notifications.and_then(|n| n.slack.as_ref());
 
         if slack.is_none() {
-            return Err(ApiForgError::Config(
+            return Err(ApiForgeError::Config(
                 "Slack configuration missing".to_string(),
             ));
         }
@@ -83,7 +83,7 @@ impl Step for SlackNotifyStep {
             .notifications
             .as_ref()
             .and_then(|n| n.slack.as_ref())
-            .ok_or_else(|| ApiForgError::Config("Slack configuration missing".to_string()))?;
+            .ok_or_else(|| ApiForgeError::Config("Slack configuration missing".to_string()))?;
 
         // Check if we should notify based on success/failure
         let should_notify = match slack_config.notify_on {

@@ -266,11 +266,11 @@ fn default_health_interval() -> u64 {
 impl Config {
     pub fn from_file(path: &PathBuf) -> crate::error::Result<Self> {
         let content = std::fs::read_to_string(path).map_err(|e| {
-            crate::error::ApiForgError::Config(format!("Failed to read config file: {}", e))
+            crate::error::ApiForgeError::Config(format!("Failed to read config file: {}", e))
         })?;
 
         let config: Config = toml::from_str(&content).map_err(|e| {
-            crate::error::ApiForgError::Config(format!("Failed to parse config: {}", e))
+            crate::error::ApiForgeError::Config(format!("Failed to parse config: {}", e))
         })?;
 
         config.validate()?;
@@ -280,76 +280,76 @@ impl Config {
     pub fn validate(&self) -> crate::error::Result<()> {
         // Git validations
         if !self.git.tag_format.contains("{version}") {
-            return Err(crate::error::ApiForgError::Config(
+            return Err(crate::error::ApiForgeError::Config(
                 "git.tag_format must contain {version} placeholder".to_string(),
             ));
         }
 
         if self.git.fetch_timeout_secs == 0 {
-            return Err(crate::error::ApiForgError::Config(
+            return Err(crate::error::ApiForgeError::Config(
                 "git.fetch_timeout_secs must be greater than 0".to_string(),
             ));
         }
 
         if self.git.push_timeout_secs == 0 {
-            return Err(crate::error::ApiForgError::Config(
+            return Err(crate::error::ApiForgeError::Config(
                 "git.push_timeout_secs must be greater than 0".to_string(),
             ));
         }
 
         if self.git.operation_timeout_secs == 0 {
-            return Err(crate::error::ApiForgError::Config(
+            return Err(crate::error::ApiForgeError::Config(
                 "git.operation_timeout_secs must be greater than 0".to_string(),
             ));
         }
 
         // Docker validations
         if self.docker.repository.is_empty() {
-            return Err(crate::error::ApiForgError::Config(
+            return Err(crate::error::ApiForgeError::Config(
                 "docker.repository cannot be empty".to_string(),
             ));
         }
 
         if self.docker.tags.is_empty() {
-            return Err(crate::error::ApiForgError::Config(
+            return Err(crate::error::ApiForgeError::Config(
                 "docker.tags must have at least one tag pattern".to_string(),
             ));
         }
 
         // Kubernetes validations
         if self.kubernetes.namespace.is_empty() {
-            return Err(crate::error::ApiForgError::Config(
+            return Err(crate::error::ApiForgeError::Config(
                 "kubernetes.namespace cannot be empty".to_string(),
             ));
         }
 
         if self.kubernetes.deployment.is_empty() {
-            return Err(crate::error::ApiForgError::Config(
+            return Err(crate::error::ApiForgeError::Config(
                 "kubernetes.deployment cannot be empty".to_string(),
             ));
         }
 
         if self.kubernetes.context.is_empty() {
-            return Err(crate::error::ApiForgError::Config(
+            return Err(crate::error::ApiForgeError::Config(
                 "kubernetes.context cannot be empty".to_string(),
             ));
         }
 
         if self.kubernetes.min_ready_percent > 100 {
-            return Err(crate::error::ApiForgError::Config(
+            return Err(crate::error::ApiForgeError::Config(
                 "kubernetes.min_ready_percent must be between 0-100".to_string(),
             ));
         }
 
         if self.kubernetes.rollout_timeout == 0 {
-            return Err(crate::error::ApiForgError::Config(
+            return Err(crate::error::ApiForgeError::Config(
                 "kubernetes.rollout_timeout must be greater than 0".to_string(),
             ));
         }
 
         // AWS region validation (if ECR is used)
         if matches!(self.docker.registry, DockerRegistry::AwsEcr) && self.aws.region.is_empty() {
-            return Err(crate::error::ApiForgError::Config(
+            return Err(crate::error::ApiForgeError::Config(
                 "aws.region is required when using ECR registry".to_string(),
             ));
         }
@@ -361,7 +361,7 @@ impl Config {
             // Docker tags must be <= 128 chars, start with letter/number,
             // and only contain letters, numbers, periods, underscores, dashes
             if tag.is_empty() {
-                return Err(crate::error::ApiForgError::Config(
+                return Err(crate::error::ApiForgeError::Config(
                     "docker.tags cannot contain empty strings".to_string(),
                 ));
             }
@@ -377,20 +377,20 @@ impl Config {
                 .replace("{git_sha_full}", "abcdef0123456789");
 
             if resolved_tag.contains('{') || resolved_tag.contains('}') {
-                return Err(crate::error::ApiForgError::Config(format!(
+                return Err(crate::error::ApiForgeError::Config(format!(
                     "docker tag '{}' contains unsupported placeholder(s). Supported placeholders: {{version}}, {{major}}, {{minor}}, {{patch}}, {{git_sha}}, {{git_sha_full}}",
                     tag
                 )));
             }
 
             if resolved_tag.len() > 128 {
-                return Err(crate::error::ApiForgError::Config(format!(
+                return Err(crate::error::ApiForgeError::Config(format!(
                     "docker tag '{}' exceeds 128 character limit after template resolution",
                     tag
                 )));
             }
             if !tag_regex.is_match(&resolved_tag) {
-                return Err(crate::error::ApiForgError::Config(format!(
+                return Err(crate::error::ApiForgeError::Config(format!(
                     "docker tag '{}' has invalid format after template resolution ('{}'). Tags must start with alphanumeric and contain only [a-zA-Z0-9_.-]",
                     tag, resolved_tag
                 )));
@@ -407,19 +407,19 @@ impl Config {
         // Health check validations
         if let Some(ref hc) = self.health_check {
             if hc.url.is_empty() {
-                return Err(crate::error::ApiForgError::Config(
+                return Err(crate::error::ApiForgeError::Config(
                     "health_check.url cannot be empty".to_string(),
                 ));
             }
 
             if hc.timeout == 0 {
-                return Err(crate::error::ApiForgError::Config(
+                return Err(crate::error::ApiForgeError::Config(
                     "health_check.timeout must be greater than 0".to_string(),
                 ));
             }
 
             if hc.interval == 0 {
-                return Err(crate::error::ApiForgError::Config(
+                return Err(crate::error::ApiForgeError::Config(
                     "health_check.interval must be greater than 0".to_string(),
                 ));
             }
@@ -429,7 +429,7 @@ impl Config {
         if let Some(ref notify) = self.notifications {
             if let Some(ref slack) = notify.slack {
                 if slack.webhook_url.is_empty() {
-                    return Err(crate::error::ApiForgError::Config(
+                    return Err(crate::error::ApiForgeError::Config(
                         "notifications.slack.webhook_url cannot be empty".to_string(),
                     ));
                 }
@@ -441,11 +441,11 @@ impl Config {
 
     pub fn save(&self, path: &PathBuf) -> crate::error::Result<()> {
         let content = toml::to_string_pretty(self).map_err(|e| {
-            crate::error::ApiForgError::Config(format!("Failed to serialize config: {}", e))
+            crate::error::ApiForgeError::Config(format!("Failed to serialize config: {}", e))
         })?;
 
         std::fs::write(path, content).map_err(|e| {
-            crate::error::ApiForgError::Config(format!("Failed to write config file: {}", e))
+            crate::error::ApiForgeError::Config(format!("Failed to write config file: {}", e))
         })?;
 
         Ok(())

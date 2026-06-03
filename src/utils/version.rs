@@ -1,7 +1,7 @@
 //! Utilities for reading and writing version information from various project types.
 
 use crate::config::Language;
-use crate::error::{ApiForgError, Result};
+use crate::error::{ApiForgeError, Result};
 use std::fs;
 use std::path::Path;
 
@@ -20,25 +20,25 @@ pub fn read_version(language: Language, path: &Path) -> Result<String> {
 pub fn read_rust_version(path: &Path) -> Result<String> {
     let content = fs::read_to_string(path)?;
     let doc: toml::Value = toml::from_str(&content)
-        .map_err(|e| ApiForgError::Config(format!("Failed to parse Cargo.toml: {}", e)))?;
+        .map_err(|e| ApiForgeError::Config(format!("Failed to parse Cargo.toml: {}", e)))?;
 
     doc.get("package")
         .and_then(|p| p.get("version"))
         .and_then(|v| v.as_str())
         .map(String::from)
-        .ok_or_else(|| ApiForgError::Config("No version field in Cargo.toml".to_string()))
+        .ok_or_else(|| ApiForgeError::Config("No version field in Cargo.toml".to_string()))
 }
 
 /// Read version from package.json (Node.js projects).
 pub fn read_node_version(path: &Path) -> Result<String> {
     let content = fs::read_to_string(path)?;
     let json: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| ApiForgError::Config(format!("Failed to parse package.json: {}", e)))?;
+        .map_err(|e| ApiForgeError::Config(format!("Failed to parse package.json: {}", e)))?;
 
     json.get("version")
         .and_then(|v| v.as_str())
         .map(String::from)
-        .ok_or_else(|| ApiForgError::Config("No version field in package.json".to_string()))
+        .ok_or_else(|| ApiForgeError::Config("No version field in package.json".to_string()))
 }
 
 /// Read version from pyproject.toml (Python projects).
@@ -46,7 +46,7 @@ pub fn read_node_version(path: &Path) -> Result<String> {
 pub fn read_python_version(path: &Path) -> Result<String> {
     let content = fs::read_to_string(path)?;
     let doc: toml::Value = toml::from_str(&content)
-        .map_err(|e| ApiForgError::Config(format!("Failed to parse pyproject.toml: {}", e)))?;
+        .map_err(|e| ApiForgeError::Config(format!("Failed to parse pyproject.toml: {}", e)))?;
 
     // Try poetry/tool.poetry.version first, then project.version
     doc.get("tool")
@@ -60,7 +60,7 @@ pub fn read_python_version(path: &Path) -> Result<String> {
                 .and_then(|v| v.as_str())
                 .map(String::from)
         })
-        .ok_or_else(|| ApiForgError::Config(
+        .ok_or_else(|| ApiForgeError::Config(
             "No version field in pyproject.toml (expected tool.poetry.version or project.version)".to_string()
         ))
 }
@@ -103,7 +103,7 @@ pub fn read_go_version(path: &Path) -> Result<String> {
         }
     }
 
-    Err(ApiForgError::Config(
+    Err(ApiForgeError::Config(
         "Could not find version in go.mod or version.go. Consider creating a version.go file with a Version constant.".to_string()
     ))
 }
@@ -143,7 +143,7 @@ pub fn read_java_version(path: &Path) -> Result<String> {
         }
     }
 
-    result.ok_or_else(|| ApiForgError::Config("No version field in pom.xml".to_string()))
+    result.ok_or_else(|| ApiForgeError::Config("No version field in pom.xml".to_string()))
 }
 
 #[cfg(test)]

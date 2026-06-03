@@ -102,7 +102,7 @@ impl DockerPushStep {
             }
             Err(e) => {
                 // Check if it's a "not found" error
-                if let crate::error::ApiForgError::Aws(AwsError::EcrRepoNotFound(_)) = e {
+                if let crate::error::ApiForgeError::Aws(AwsError::EcrRepoNotFound(_)) = e {
                     tracing::info!("ECR repository '{}' not found, creating it...", repo_name);
                     let repo_uri = aws.create_repository(repo_name).await?;
                     self.ecr_repo_created.store(true, Ordering::SeqCst);

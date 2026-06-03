@@ -150,7 +150,7 @@ mod tests {
         AwsConfig, Config, DockerConfig, DockerRegistry, GitConfig, KubernetesConfig, Language,
         ProjectConfig,
     };
-    use crate::error::ApiForgError;
+    use crate::error::ApiForgeError;
     use async_trait::async_trait;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -192,7 +192,7 @@ mod tests {
                 .push(format!("execute:{}", self.name));
 
             if self.fail_on_execute {
-                return Err(ApiForgError::StepFailed(format!(
+                return Err(ApiForgeError::StepFailed(format!(
                     "step {} failed",
                     self.name
                 )));

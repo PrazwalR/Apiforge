@@ -1,4 +1,4 @@
-use crate::error::{ApiForgError, Result};
+use crate::error::{ApiForgeError, Result};
 use std::collections::HashMap;
 use tera::{Context, Tera};
 
@@ -21,7 +21,7 @@ impl TemplateEngine {
 
         self.tera
             .render_str(template, &tera_context)
-            .map_err(|e| ApiForgError::Config(format!("Template rendering failed: {}", e)))
+            .map_err(|e| ApiForgeError::Config(format!("Template rendering failed: {}", e)))
     }
 
     pub fn render_simple(&mut self, template: &str, key: &str, value: &str) -> Result<String> {

@@ -41,9 +41,9 @@ impl RetryableError for AwsRetryableError {
     }
 }
 
-impl From<AwsRetryableError> for crate::error::ApiForgError {
+impl From<AwsRetryableError> for crate::error::ApiForgeError {
     fn from(e: AwsRetryableError) -> Self {
-        crate::error::ApiForgError::Aws(e.0)
+        crate::error::ApiForgeError::Aws(e.0)
     }
 }
 

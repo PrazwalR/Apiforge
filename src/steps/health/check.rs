@@ -1,5 +1,5 @@
 use crate::config::HttpMethod;
-use crate::error::{ApiForgError, Result};
+use crate::error::{ApiForgeError, Result};
 use crate::steps::{Step, StepContext, StepOutput};
 use crate::utils::TemplateEngine;
 use async_trait::async_trait;
@@ -19,7 +19,7 @@ impl HealthCheckStep {
 
     async fn check_health(&self, ctx: &StepContext) -> Result<bool> {
         let health_config = ctx.config.health_check.as_ref().ok_or_else(|| {
-            ApiForgError::Config("Health check configuration missing".to_string())
+            ApiForgeError::Config("Health check configuration missing".to_string())
         })?;
 
         // Build template context for URL
@@ -34,7 +34,7 @@ impl HealthCheckStep {
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| {
-                ApiForgError::StepFailed(format!("Failed to create HTTP client: {}", e))
+                ApiForgeError::StepFailed(format!("Failed to create HTTP client: {}", e))
             })?;
 
         // Use the configured HTTP method
@@ -48,7 +48,7 @@ impl HealthCheckStep {
         let response = request
             .send()
             .await
-            .map_err(|e| ApiForgError::StepFailed(format!("Health check request failed: {}", e)))?;
+            .map_err(|e| ApiForgeError::StepFailed(format!("Health check request failed: {}", e)))?;
 
         // Check status code
         if response.status().as_u16() != health_config.expected_status {
@@ -66,7 +66,7 @@ impl HealthCheckStep {
             &health_config.expected_body_value,
         ) {
             let body: serde_json::Value = response.json().await.map_err(|e| {
-                ApiForgError::StepFailed(format!("Failed to parse health check response: {}", e))
+                ApiForgeError::StepFailed(format!("Failed to parse health check response: {}", e))
             })?;
 
             let actual_value = body.pointer(field).and_then(|v| v.as_str()).unwrap_or("");
@@ -101,7 +101,7 @@ impl Step for HealthCheckStep {
 
     async fn validate(&self, ctx: &StepContext) -> Result<()> {
         if ctx.config.health_check.is_none() {
-            return Err(ApiForgError::Config(
+            return Err(ApiForgeError::Config(
                 "Health check configuration missing".to_string(),
             ));
         }
@@ -110,7 +110,7 @@ impl Step for HealthCheckStep {
 
     async fn execute(&self, ctx: &StepContext) -> Result<StepOutput> {
         let health_config = ctx.config.health_check.as_ref().ok_or_else(|| {
-            ApiForgError::Config("Health check configuration missing".to_string())
+            ApiForgeError::Config("Health check configuration missing".to_string())
         })?;
 
         let timeout = Duration::from_secs(health_config.timeout);
@@ -138,7 +138,7 @@ impl Step for HealthCheckStep {
             }
 
             if start.elapsed() >= timeout {
-                return Err(ApiForgError::StepFailed(format!(
+                return Err(ApiForgeError::StepFailed(format!(
                     "Health check failed after {} attempts over {}s",
                     attempts,
                     start.elapsed().as_secs()

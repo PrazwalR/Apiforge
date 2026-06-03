@@ -50,9 +50,9 @@ impl RetryableError for K8sRetryableError {
     }
 }
 
-impl From<K8sRetryableError> for crate::error::ApiForgError {
+impl From<K8sRetryableError> for crate::error::ApiForgeError {
     fn from(e: K8sRetryableError) -> Self {
-        crate::error::ApiForgError::Kubernetes(e.0)
+        crate::error::ApiForgeError::Kubernetes(e.0)
     }
 }
 

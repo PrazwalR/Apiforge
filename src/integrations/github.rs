@@ -44,9 +44,9 @@ impl RetryableError for GitHubRetryableError {
     }
 }
 
-impl From<GitHubRetryableError> for crate::error::ApiForgError {
+impl From<GitHubRetryableError> for crate::error::ApiForgeError {
     fn from(e: GitHubRetryableError) -> Self {
-        crate::error::ApiForgError::GitHub(e.0)
+        crate::error::ApiForgeError::GitHub(e.0)
     }
 }
 
