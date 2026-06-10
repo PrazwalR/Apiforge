@@ -104,14 +104,17 @@ impl ChangelogStep {
             "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n".to_string()
         };
 
-        // Find the end of the header section (first double newline)
-        // If not found, treat entire content as rest (new file case)
-        let updated = if let Some(header_end) = existing.find("\n\n") {
-            // Safe to split: header_end + 2 is guaranteed to be valid since we found "\n\n"
-            let (header, rest) = existing.split_at(header_end + 2);
+        // Insert the new release section before the first existing release
+        // heading so the file header (title + description) stays intact.
+        // Splitting at the first blank line instead would drop the new
+        // section between the title and its description paragraph.
+        let updated = if existing.starts_with("## [") {
+            format!("{}{}", new_content, existing)
+        } else if let Some(pos) = existing.find("\n## [") {
+            let (header, rest) = existing.split_at(pos + 1);
             format!("{}{}{}", header, new_content, rest)
         } else {
-            // No double newline found - append to existing content
+            // No release sections yet: append after the header.
             format!("{}\n\n{}", existing.trim_end(), new_content)
         };
 
@@ -164,7 +167,8 @@ impl Step for ChangelogStep {
         let commits = if let Some(ref prev_tag) = self.previous_tag {
             repo.get_commits_between(prev_tag, "HEAD")?
         } else {
-            Vec::new()
+            // First release: no previous tag, so include the full history.
+            repo.get_commits_up_to("HEAD")?
         };
 
         let changelog_content =
@@ -185,7 +189,8 @@ impl Step for ChangelogStep {
         let commits = if let Some(ref prev_tag) = self.previous_tag {
             repo.get_commits_between(prev_tag, "HEAD")?
         } else {
-            Vec::new()
+            // First release: no previous tag, so include the full history.
+            repo.get_commits_up_to("HEAD")?
         };
 
         // Generate preview
@@ -243,5 +248,63 @@ impl Step for ChangelogStep {
         repo.checkout_file(rel_path)?;
         tracing::info!("Rolled back changelog changes");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_prepend_keeps_header_intact_and_orders_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("CHANGELOG.md");
+        std::fs::write(
+            &path,
+            "# Changelog\n\nAll notable changes documented here.\n\n## [1.0.0] - 2026-01-01\n\n- old\n",
+        )
+        .unwrap();
+
+        let step = ChangelogStep::new("1.1.0".to_string(), Some("v1.0.0".to_string()));
+        step.prepend_to_changelog(&path, "## [1.1.0] - 2026-06-10\n\n- new\n\n")
+            .unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let header_pos = content.find("All notable").unwrap();
+        let new_pos = content.find("## [1.1.0]").unwrap();
+        let old_pos = content.find("## [1.0.0]").unwrap();
+        assert!(header_pos < new_pos, "header must stay above new section");
+        assert!(new_pos < old_pos, "newest section must come first");
+    }
+
+    #[test]
+    fn test_prepend_creates_new_file_with_header_then_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("CHANGELOG.md");
+
+        let step = ChangelogStep::new("1.0.0".to_string(), None);
+        step.prepend_to_changelog(&path, "## [1.0.0] - 2026-06-10\n\n- first\n\n")
+            .unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.starts_with("# Changelog"));
+        assert!(
+            content.find("documented in this file").unwrap() < content.find("## [1.0.0]").unwrap(),
+            "description paragraph must precede release sections"
+        );
+    }
+
+    #[test]
+    fn test_prepend_handles_file_starting_with_release_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("CHANGELOG.md");
+        std::fs::write(&path, "## [1.0.0] - 2026-01-01\n\n- old\n").unwrap();
+
+        let step = ChangelogStep::new("1.1.0".to_string(), Some("v1.0.0".to_string()));
+        step.prepend_to_changelog(&path, "## [1.1.0] - 2026-06-10\n\n- new\n\n")
+            .unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.starts_with("## [1.1.0]"));
     }
 }

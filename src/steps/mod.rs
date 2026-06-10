@@ -1,9 +1,18 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use crate::config::Config;
 use crate::error::Result;
+
+/// Sink for live progress messages from long-running steps (docker builds,
+/// rollout waits, health-check polling). Implementations decide how to render
+/// them — e.g. updating a terminal spinner. Must be cheap and non-blocking.
+pub trait ProgressReporter: Send + Sync {
+    /// Replace the current progress message for the running step.
+    fn set_message(&self, message: &str);
+}
 
 /// Shared context available to every step during validation/execution/rollback.
 pub struct StepContext {
@@ -13,6 +22,17 @@ pub struct StepContext {
     pub dry_run: bool,
     /// Cross-step state bag for lightweight value passing.
     pub state: HashMap<String, String>,
+    /// Optional live progress sink for long-running operations.
+    pub progress: Option<Arc<dyn ProgressReporter>>,
+}
+
+impl StepContext {
+    /// Report step progress if a reporter is attached; no-op otherwise.
+    pub fn report_progress(&self, message: &str) {
+        if let Some(ref reporter) = self.progress {
+            reporter.set_message(message);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

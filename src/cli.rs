@@ -96,7 +96,7 @@ pub struct ReleaseArgs {
 
 #[derive(Parser)]
 pub struct RollbackArgs {
-    /// Version to roll back to
+    /// Version to roll back to (auto-detected from release history when omitted)
     #[arg(long)]
     pub to: Option<String>,
 
@@ -107,6 +107,10 @@ pub struct RollbackArgs {
     /// Skip notifications
     #[arg(long)]
     pub skip_notify: bool,
+
+    /// Skip confirmation prompt
+    #[arg(long, short)]
+    pub yes: bool,
 }
 
 #[derive(Parser)]

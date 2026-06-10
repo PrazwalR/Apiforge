@@ -86,7 +86,7 @@ impl AuditStore {
 
         let db = retry::with_sled_retry(&retry_config, "Open audit database", || sled::open(path))?;
 
-        info!("Audit store opened at {:?}", path);
+        debug!("Audit store opened at {:?}", path);
         Ok(Self { db, retry_config })
     }
 

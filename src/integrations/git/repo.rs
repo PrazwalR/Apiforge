@@ -75,13 +75,15 @@ impl GitRepo {
         Ok(branch_name.to_string())
     }
 
-    pub fn is_working_tree_clean(&self) -> Result<bool> {
-        let statuses = self
-            .repo
-            .statuses(None)
-            .map_err(|e| GitError::GitOperation(format!("Failed to get status: {}", e)))?;
+    /// Apiforge's own state directory (audit store). Never counts as working
+    /// tree dirt — otherwise the first release's audit write would block
+    /// every subsequent release's clean-tree preflight.
+    fn is_internal_path(path: &str) -> bool {
+        path == ".apiforge" || path.starts_with(".apiforge/")
+    }
 
-        Ok(statuses.is_empty())
+    pub fn is_working_tree_clean(&self) -> Result<bool> {
+        Ok(self.get_uncommitted_changes()?.is_empty())
     }
 
     pub fn get_uncommitted_changes(&self) -> Result<Vec<String>> {
@@ -93,7 +95,9 @@ impl GitRepo {
         let mut changes = Vec::new();
         for entry in statuses.iter() {
             if let Some(path) = entry.path() {
-                changes.push(path.to_string());
+                if !Self::is_internal_path(path) {
+                    changes.push(path.to_string());
+                }
             }
         }
 
@@ -147,6 +151,31 @@ impl GitRepo {
         Ok((ahead, behind))
     }
 
+    /// List all tags matching `pattern`, sorted newest-first by semver
+    /// (non-semver tags sort last, lexicographically descending).
+    pub fn list_tags(&self, pattern: &str) -> Result<Vec<String>> {
+        let tags = self
+            .repo
+            .tag_names(Some(pattern))
+            .map_err(|e| GitError::GitOperation(format!("Failed to get tags: {}", e)))?;
+
+        let mut tag_list: Vec<String> = tags.iter().filter_map(|t| t.map(String::from)).collect();
+
+        tag_list.sort_by(|a, b| {
+            let a_ver = semver::Version::parse(a.trim_start_matches('v'));
+            let b_ver = semver::Version::parse(b.trim_start_matches('v'));
+
+            match (a_ver, b_ver) {
+                (Ok(av), Ok(bv)) => bv.cmp(&av),
+                (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                (Err(_), Err(_)) => b.cmp(a),
+            }
+        });
+
+        Ok(tag_list)
+    }
+
     pub fn get_latest_tag(&self, pattern: &str) -> Result<Option<String>> {
         let tags = self
             .repo
@@ -191,6 +220,43 @@ impl GitRepo {
         revwalk
             .hide(from_obj.id())
             .map_err(|e| GitError::GitOperation(format!("Failed to hide from revwalk: {}", e)))?;
+
+        let mut commits = Vec::new();
+        for oid in revwalk {
+            let oid = oid
+                .map_err(|e| GitError::GitOperation(format!("Failed to get commit oid: {}", e)))?;
+            let commit = self
+                .repo
+                .find_commit(oid)
+                .map_err(|e| GitError::GitOperation(format!("Failed to find commit: {}", e)))?;
+
+            commits.push(CommitInfo {
+                sha: commit.id().to_string(),
+                message: commit.message().unwrap_or("").to_string(),
+                author: commit.author().name().unwrap_or("").to_string(),
+                timestamp: commit.time().seconds(),
+            });
+        }
+
+        Ok(commits)
+    }
+
+    /// Walk all commits reachable from `to` (used for first releases where
+    /// there is no previous tag to diff against).
+    pub fn get_commits_up_to(&self, to: &str) -> Result<Vec<CommitInfo>> {
+        let to_obj = self
+            .repo
+            .revparse_single(to)
+            .map_err(|e| GitError::GitOperation(format!("Failed to parse to ref: {}", e)))?;
+
+        let mut revwalk = self
+            .repo
+            .revwalk()
+            .map_err(|e| GitError::GitOperation(format!("Failed to create revwalk: {}", e)))?;
+
+        revwalk
+            .push(to_obj.id())
+            .map_err(|e| GitError::GitOperation(format!("Failed to push to revwalk: {}", e)))?;
 
         let mut commits = Vec::new();
         for oid in revwalk {

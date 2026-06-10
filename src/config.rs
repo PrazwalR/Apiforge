@@ -269,12 +269,49 @@ impl Config {
             crate::error::ApiForgeError::Config(format!("Failed to read config file: {}", e))
         })?;
 
-        let config: Config = toml::from_str(&content).map_err(|e| {
+        let mut config: Config = toml::from_str(&content).map_err(|e| {
             crate::error::ApiForgeError::Config(format!("Failed to parse config: {}", e))
         })?;
 
+        config.resolve_env_vars()?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Resolve `${VAR}` environment variable references in fields that may
+    /// carry secrets or environment-specific values (tokens, webhook URLs).
+    ///
+    /// Fails with `EnvVarMissing` if a referenced variable is not set, so a
+    /// misconfigured environment surfaces at config load instead of as an
+    /// opaque auth failure mid-release.
+    fn resolve_env_vars(&mut self) -> crate::error::Result<()> {
+        use crate::utils::env::resolve_env_vars;
+
+        if let Some(ref mut github) = self.github {
+            github.token = resolve_env_vars(&github.token)?;
+            github.repository = resolve_env_vars(&github.repository)?;
+        }
+
+        if let Some(ref mut notifications) = self.notifications {
+            if let Some(ref mut slack) = notifications.slack {
+                slack.webhook_url = resolve_env_vars(&slack.webhook_url)?;
+            }
+            if let Some(ref mut webhook) = notifications.webhook {
+                webhook.url = resolve_env_vars(&webhook.url)?;
+                webhook.body = resolve_env_vars(&webhook.body)?;
+                if let Some(ref mut headers) = webhook.headers {
+                    for value in headers.values_mut() {
+                        *value = resolve_env_vars(value)?;
+                    }
+                }
+            }
+        }
+
+        if let Some(ref mut hc) = self.health_check {
+            hc.url = resolve_env_vars(&hc.url)?;
+        }
+
+        Ok(())
     }
 
     pub fn validate(&self) -> crate::error::Result<()> {
@@ -449,5 +486,98 @@ impl Config {
         })?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_config(content: &str) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+        file
+    }
+
+    fn base_config(extra: &str) -> String {
+        format!(
+            r#"[project]
+name = "test"
+language = "rust"
+
+[git]
+main_branch = "main"
+tag_format = "v{{version}}"
+commit_message = "release"
+
+[docker]
+registry = "aws_ecr"
+repository = "test"
+tags = ["{{version}}"]
+
+[kubernetes]
+context = "prod"
+namespace = "default"
+deployment = "test"
+manifest_path = "k8s/deployment.yaml"
+image_field = "0"
+
+[aws]
+region = "us-east-1"
+{extra}"#
+        )
+    }
+
+    #[test]
+    fn test_from_file_resolves_env_vars_in_secrets() {
+        std::env::set_var("APIFORGE_TEST_GH_TOKEN", "ghx_resolved_token");
+        let file = write_config(&base_config(
+            "\n[github]\nrepository = \"owner/repo\"\ntoken = \"${APIFORGE_TEST_GH_TOKEN}\"\n",
+        ));
+
+        let config = Config::from_file(&file.path().to_path_buf()).unwrap();
+        assert_eq!(
+            config.github.unwrap().token,
+            "ghx_resolved_token",
+            "env var reference must be resolved at load time"
+        );
+    }
+
+    #[test]
+    fn test_from_file_errors_on_missing_env_var() {
+        std::env::remove_var("APIFORGE_TEST_MISSING_TOKEN");
+        let file = write_config(&base_config(
+            "\n[github]\nrepository = \"owner/repo\"\ntoken = \"${APIFORGE_TEST_MISSING_TOKEN}\"\n",
+        ));
+
+        let err = Config::from_file(&file.path().to_path_buf()).unwrap_err();
+        assert!(
+            err.to_string().contains("APIFORGE_TEST_MISSING_TOKEN"),
+            "error should name the missing variable, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_from_file_resolves_slack_webhook_env() {
+        std::env::set_var(
+            "APIFORGE_TEST_SLACK_URL",
+            "https://hooks.slack.com/services/T0/B0/x",
+        );
+        let file = write_config(&base_config(
+            "\n[notifications.slack]\nwebhook_url = \"${APIFORGE_TEST_SLACK_URL}\"\nmessage = \"{{ version }}\"\n",
+        ));
+
+        let config = Config::from_file(&file.path().to_path_buf()).unwrap();
+        assert_eq!(
+            config.notifications.unwrap().slack.unwrap().webhook_url,
+            "https://hooks.slack.com/services/T0/B0/x"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_unknown_tag_placeholder() {
+        let file = write_config(&base_config("").replace("{version}\"]", "{unknown}\"]"));
+        assert!(Config::from_file(&file.path().to_path_buf()).is_err());
     }
 }

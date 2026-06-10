@@ -107,6 +107,19 @@ region = "us-east-1"
 
     std::fs::write(&config_path, default_config)?;
 
+    // Keep apiforge's local state (audit store) out of version control.
+    let gitignore_path = PathBuf::from(".gitignore");
+    let gitignore = std::fs::read_to_string(&gitignore_path).unwrap_or_default();
+    if !gitignore.lines().any(|l| l.trim() == ".apiforge/") {
+        let mut updated = gitignore;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(".apiforge/\n");
+        std::fs::write(&gitignore_path, updated)?;
+        println!("  Added .apiforge/ to .gitignore");
+    }
+
     println!("✓ Initialized apiforge for '{}'", name);
     println!("  Created apiforge.toml — edit it to match your project setup.");
     println!("\nNext steps:");
@@ -244,49 +257,65 @@ async fn cmd_release(config_path: &str, args: apiforge::cli::ReleaseArgs) -> any
 
     let previous_tag = repo.get_latest_tag(&config.git.tag_format.replace("{version}", "*"))?;
 
+    // In JSON output mode stdout must carry only the JSON document; all
+    // human-readable chrome (plan, step progress) goes to stderr instead.
+    let json_mode = args.output == "json";
+
     // Show release plan
-    println!("\n{}", "▸ Release Plan".bold().cyan());
-    println!("  Project:     {}", config.project.name.bold());
-    println!(
+    use std::fmt::Write as _;
+    let mut plan = String::new();
+    let _ = writeln!(plan, "\n{}", "▸ Release Plan".bold().cyan());
+    let _ = writeln!(plan, "  Project:     {}", config.project.name.bold());
+    let _ = writeln!(
+        plan,
         "  Version:     {} → {}",
         current_version.dimmed(),
         new_version_str.green().bold()
     );
-    println!("  Bump type:   {}", args.bump);
+    let _ = writeln!(plan, "  Bump type:   {}", args.bump);
     if let Some(ref tag) = previous_tag {
-        println!("  Previous:    {}", tag.dimmed());
+        let _ = writeln!(plan, "  Previous:    {}", tag.dimmed());
     }
-    println!();
+    let _ = writeln!(plan);
 
     // Show what will happen
-    println!("{}", "  Steps to execute:".dimmed());
-    println!("  1. Validate git repository state");
-    println!("  2. Bump version in {}", version_file);
+    let _ = writeln!(plan, "{}", "  Steps to execute:".dimmed());
+    let _ = writeln!(plan, "  1. Validate git repository state");
+    let _ = writeln!(plan, "  2. Bump version in {}", version_file);
     if config.git.changelog && !args.no_changelog {
-        println!("  3. Generate changelog");
+        let _ = writeln!(plan, "  3. Generate changelog");
     }
-    println!("  4. Commit and tag");
-    println!("  5. Push to remote");
+    let _ = writeln!(plan, "  4. Commit and tag");
+    let _ = writeln!(plan, "  5. Push to remote");
 
     if !args.skip_docker {
-        println!("  6. Build Docker image");
-        println!("  7. Push to {:?}", config.docker.registry);
+        let _ = writeln!(plan, "  6. Build Docker image");
+        let _ = writeln!(plan, "  7. Push to {:?}", config.docker.registry);
     }
 
     if !args.skip_k8s {
-        println!("  8. Update Kubernetes deployment");
-        println!("  9. Wait for rollout");
+        let _ = writeln!(plan, "  8. Update Kubernetes deployment");
+        let _ = writeln!(plan, "  9. Wait for rollout");
     }
 
-    if !args.skip_github && config.github.is_some() {
-        println!("  10. Create GitHub release");
+    let github_release_enabled = config
+        .github
+        .as_ref()
+        .map(|g| g.create_release)
+        .unwrap_or(false);
+    if !args.skip_github && github_release_enabled {
+        let _ = writeln!(plan, "  10. Create GitHub release");
     }
 
     if config.health_check.is_some() {
-        println!("  11. Verify service health");
+        let _ = writeln!(plan, "  11. Verify service health");
     }
 
-    println!();
+    if json_mode {
+        eprintln!("{}", plan);
+    } else {
+        println!("{}", plan);
+    }
 
     // Confirmation prompt (unless --yes or --dry-run)
     if !args.dry_run && !args.yes {
@@ -304,6 +333,9 @@ async fn cmd_release(config_path: &str, args: apiforge::cli::ReleaseArgs) -> any
     // Build the orchestrator with all steps
     let mut orchestrator =
         apiforge::orchestrator::ReleaseOrchestrator::new(config.clone(), args.dry_run);
+    if json_mode {
+        orchestrator = orchestrator.with_stderr_output();
+    }
 
     // Git steps
     orchestrator.add_step(Box::new(apiforge::steps::git::GitPreflightStep::new()));
@@ -311,16 +343,18 @@ async fn cmd_release(config_path: &str, args: apiforge::cli::ReleaseArgs) -> any
         bump_type,
     )));
 
-    if config.git.changelog && !args.no_changelog {
+    let changelog_enabled = config.git.changelog && !args.no_changelog;
+    if changelog_enabled {
         orchestrator.add_step(Box::new(apiforge::steps::git::ChangelogStep::new(
             new_version_str.clone(),
             previous_tag.clone(),
         )));
     }
 
-    orchestrator.add_step(Box::new(apiforge::steps::git::GitCommitStep::new(
-        new_version_str.clone(),
-    )));
+    orchestrator.add_step(Box::new(
+        apiforge::steps::git::GitCommitStep::new(new_version_str.clone())
+            .with_changelog(changelog_enabled),
+    ));
     orchestrator.add_step(Box::new(apiforge::steps::git::GitTagStep::new(
         new_version.clone(),
     )));
@@ -346,8 +380,8 @@ async fn cmd_release(config_path: &str, args: apiforge::cli::ReleaseArgs) -> any
         orchestrator.add_step(Box::new(apiforge::steps::kubernetes::K8sRolloutStep::new()));
     }
 
-    // GitHub release
-    if !args.skip_github && config.github.is_some() {
+    // GitHub release (honors the create_release config flag)
+    if !args.skip_github && github_release_enabled {
         orchestrator.add_step(Box::new(
             apiforge::steps::github::GitHubReleaseStep::new(new_version.clone())
                 .with_previous_tag(previous_tag.clone()),
@@ -362,123 +396,216 @@ async fn cmd_release(config_path: &str, args: apiforge::cli::ReleaseArgs) -> any
     }
 
     // Run the pipeline
-    let outputs = orchestrator.run().await?;
+    let pipeline_start = std::time::Instant::now();
+    let report = orchestrator.run().await;
+    let success = report.error.is_none();
+    let error_message = report
+        .error
+        .as_ref()
+        .map(|e| apiforge::utils::sanitize_message(&e.to_string()));
 
-    // Success notification
-    if !args.skip_notify && config.notifications.is_some() {
-        let notify_result = send_success_notification(&config, &new_version).await;
-        if let Err(e) = notify_result {
-            tracing::warn!("Failed to send notification: {}", e);
-        }
+    // Notifications fire for both success and failure (notify_on filtering
+    // happens inside the steps), but never in dry-run mode.
+    if !args.dry_run && !args.skip_notify && config.notifications.is_some() {
+        send_notifications(&config, &new_version, success, error_message.clone()).await;
     }
 
-    // Record in audit log
-    let audit_dir = std::path::Path::new(".apiforge/audit");
-    {
-        // Scope ensures AuditStore is dropped and flushed before process exits
-        if let Ok(store) = apiforge::audit::AuditStore::open(audit_dir) {
-            let record = apiforge::audit::AuditStore::new_record(
-                &new_version_str,
-                &bump_type.to_string(),
-                args.dry_run,
-            );
-            if let Err(e) = store.record(&record) {
-                tracing::warn!("Failed to write audit record: {}", e);
-            }
-            // Explicit flush to ensure data is persisted
-            if let Err(e) = store.flush() {
-                tracing::warn!("Failed to flush audit database: {}", e);
-            }
-        } else {
-            tracing::warn!("Failed to open audit database at {:?}", audit_dir);
-        }
-        // AuditStore is dropped here, triggering the Drop impl
+    // Record in audit log. Dry-runs are not recorded: --dry-run promises no
+    // side effects, and phantom entries would pollute release history.
+    if !args.dry_run {
+        record_audit(
+            &new_version_str,
+            &bump_type.to_string(),
+            &report,
+            pipeline_start.elapsed(),
+            error_message.clone(),
+        );
     }
 
     // Output results
     if args.output == "json" {
         let result = serde_json::json!({
-            "success": true,
+            "success": success,
             "version": new_version_str,
             "bump_type": bump_type.to_string(),
             "dry_run": args.dry_run,
-            "steps": outputs.iter().map(|o| serde_json::json!({
-                "status": o.status.to_string(),
+            "rolled_back": report.rolled_back,
+            "error": error_message,
+            "steps": report.steps.iter().map(|(name, o)| serde_json::json!({
+                "name": name,
+                "status": match o.status {
+                    apiforge::steps::StepStatus::Success => "success",
+                    apiforge::steps::StepStatus::Skipped => "skipped",
+                    apiforge::steps::StepStatus::Failed => "failed",
+                },
                 "message": o.message,
                 "duration_ms": o.duration_ms
             })).collect::<Vec<_>>()
         });
         println!("{}", serde_json::to_string_pretty(&result)?);
-    } else {
+    } else if success {
         println!(
             "\n{}",
             format!("✨ Release {} complete!", new_version)
                 .green()
                 .bold()
         );
-        println!("   {} steps executed successfully", outputs.len());
+        println!("   {} steps executed successfully", report.steps.len());
     }
 
-    Ok(())
+    match report.error {
+        Some(e) => Err(e.into()),
+        None => Ok(()),
+    }
 }
 
-async fn send_success_notification(
+/// Dispatch configured notifications (Slack and/or generic webhook) using the
+/// notification steps, which handle notify_on filtering and templating.
+async fn send_notifications(
     config: &Config,
     version: &semver::Version,
-) -> anyhow::Result<()> {
-    // This would use the notification steps, simplified here
-    if let Some(ref notifications) = config.notifications {
-        if let Some(ref slack) = notifications.slack {
-            let client = reqwest::Client::new();
-            let message = slack
-                .message
-                .replace("{{ version }}", &version.to_string())
-                .replace("{{ project }}", &config.project.name)
-                .replace("{{ status }}", "success")
-                .replace("{{ status_emoji }}", "✅");
+    success: bool,
+    error_message: Option<String>,
+) {
+    use apiforge::steps::notify::{SlackNotifyStep, WebhookNotifyStep};
+    use apiforge::steps::{Step, StepContext};
 
-            let payload = serde_json::json!({
-                "text": message
-            });
+    let notifications = match config.notifications {
+        Some(ref n) => n,
+        None => return,
+    };
 
-            client
-                .post(&slack.webhook_url)
-                .json(&payload)
-                .send()
-                .await?;
+    let ctx = StepContext {
+        config: config.clone(),
+        dry_run: false,
+        state: std::collections::HashMap::new(),
+        progress: None,
+    };
+
+    if notifications.slack.is_some() {
+        let mut step = SlackNotifyStep::new(version.clone(), success);
+        if let Some(ref err) = error_message {
+            step = step.with_error(err.clone());
+        }
+        if let Err(e) = step.execute(&ctx).await {
+            tracing::warn!("Failed to send Slack notification: {}", e);
         }
     }
-    Ok(())
+
+    if notifications.webhook.is_some() {
+        let mut step = WebhookNotifyStep::new(version.clone(), success);
+        if let Some(ref err) = error_message {
+            step = step.with_error(err.clone());
+        }
+        if let Err(e) = step.execute(&ctx).await {
+            tracing::warn!("Failed to send webhook notification: {}", e);
+        }
+    }
+}
+
+/// Persist a release audit record reflecting the actual run outcome:
+/// per-step results, total duration, and Success/Failed/RolledBack status.
+fn record_audit(
+    version: &str,
+    bump_type: &str,
+    report: &apiforge::orchestrator::RunReport,
+    duration: std::time::Duration,
+    error_message: Option<String>,
+) {
+    use apiforge::audit::{AuditStore, ReleaseStatus, StepRecord, StepStatus as AuditStepStatus};
+
+    let audit_dir = std::path::Path::new(".apiforge/audit");
+    match AuditStore::open(audit_dir) {
+        Ok(store) => {
+            let mut record = AuditStore::new_record(version, bump_type, false);
+            record.status = if report.error.is_none() {
+                ReleaseStatus::Success
+            } else if report.rolled_back {
+                ReleaseStatus::RolledBack
+            } else {
+                ReleaseStatus::Failed
+            };
+            record.duration_ms = duration.as_millis() as u64;
+            record.steps = report
+                .steps
+                .iter()
+                .map(|(name, o)| StepRecord {
+                    name: name.clone(),
+                    status: match o.status {
+                        apiforge::steps::StepStatus::Success => AuditStepStatus::Success,
+                        apiforge::steps::StepStatus::Skipped => AuditStepStatus::Skipped,
+                        apiforge::steps::StepStatus::Failed => AuditStepStatus::Failed,
+                    },
+                    duration_ms: o.duration_ms,
+                    message: Some(o.message.clone()),
+                })
+                .collect();
+            if let Some(err) = error_message {
+                record.metadata.insert("error".to_string(), err);
+            }
+
+            if let Err(e) = store.record(&record) {
+                tracing::warn!("Failed to write audit record: {}", e);
+            }
+            if let Err(e) = store.flush() {
+                tracing::warn!("Failed to flush audit database: {}", e);
+            }
+        }
+        Err(_) => tracing::warn!("Failed to open audit database at {:?}", audit_dir),
+    }
 }
 
 async fn cmd_rollback(config_path: &str, args: apiforge::cli::RollbackArgs) -> anyhow::Result<()> {
     use colored::Colorize;
+    use dialoguer::Confirm;
 
     let path = PathBuf::from(config_path);
     let config = Config::from_file(&path)?;
 
-    let repo = apiforge::integrations::git::GitRepo::open()?;
-
-    // Get the target version
-    let target_version = if let Some(ref to_version) = args.to {
-        to_version.clone()
+    // Resolve the target version: explicit --to wins, otherwise auto-detect
+    // from release history / git tags anchored on the deployed version.
+    let (target_version, current_version, source) = if let Some(ref to_version) = args.to {
+        (to_version.clone(), None, "--to flag")
     } else {
-        // Get previous tag
-        let _tags = repo.get_latest_tag("v*")?;
-        // Would need to get second-to-last tag
-        anyhow::bail!("Automatic rollback target detection not yet implemented. Please specify --to <version>");
+        detect_rollback_target(&config, args.dry_run).await?
     };
 
     println!("\n{}", "▸ Rollback Plan".bold().cyan());
-    println!("  Target version: {}", target_version.bold());
+    if let Some(ref current) = current_version {
+        println!("  Currently deployed: {}", current);
+    }
+    println!(
+        "  Target version:     {} {}",
+        target_version.bold(),
+        format!("(from {})", source).dimmed()
+    );
+    if config.health_check.is_some() {
+        println!("  Post-rollback:      health check verification");
+    }
 
     if args.dry_run {
         println!("\n{}", "[dry-run] Would perform the following:".yellow());
         println!("  1. Update Kubernetes deployment to {}", target_version);
         println!("  2. Wait for rollout");
-        println!("  3. Verify health check");
+        if config.health_check.is_some() {
+            println!("  3. Verify health check");
+        }
         return Ok(());
     }
+
+    if !args.yes {
+        let confirmed = Confirm::new()
+            .with_prompt(format!("Roll back to {}?", target_version))
+            .default(false)
+            .interact()?;
+        if !confirmed {
+            println!("Rollback cancelled.");
+            return Ok(());
+        }
+    }
+
+    let out = apiforge::output::OutputManager::new();
+    out.section("Executing rollback");
 
     // Perform Kubernetes rollback
     let k8s =
@@ -487,18 +614,25 @@ async fn cmd_rollback(config_path: &str, args: apiforge::cli::RollbackArgs) -> a
     // Build the full image name with target version
     let image_base = match config.docker.registry {
         apiforge::config::DockerRegistry::AwsEcr => {
-            let aws = apiforge::integrations::aws::AwsClient::new(&config.aws.region).await?;
+            let aws = if let Some(ref profile) = config.aws.profile {
+                apiforge::integrations::aws::AwsClient::with_profile(&config.aws.region, profile)
+                    .await?
+            } else {
+                apiforge::integrations::aws::AwsClient::new(&config.aws.region).await?
+            };
             let (account_id, _) = aws.get_caller_identity().await?;
             let registry_url = aws.get_ecr_registry_url(&account_id);
             format!("{}/{}", registry_url, config.docker.repository)
+        }
+        apiforge::config::DockerRegistry::Ghcr => {
+            format!("ghcr.io/{}", config.docker.repository)
         }
         _ => config.docker.repository.clone(),
     };
 
     let target_image = format!("{}:{}", image_base, target_version.trim_start_matches('v'));
 
-    println!("  Rolling back to: {}", target_image);
-
+    out.step_status("k8s-update", &format!("setting image {}...", target_image));
     k8s.update_deployment_image(
         &config.kubernetes.namespace,
         &config.kubernetes.deployment,
@@ -506,21 +640,52 @@ async fn cmd_rollback(config_path: &str, args: apiforge::cli::RollbackArgs) -> a
         &target_image,
     )
     .await?;
+    out.step_ok("k8s-update");
 
-    println!("  Waiting for rollout...");
-
+    out.step_status("k8s-rollout", "waiting for rollout...");
+    let reporter = out.progress_reporter();
     k8s.wait_for_rollout(
         &config.kubernetes.namespace,
         &config.kubernetes.deployment,
         config.kubernetes.rollout_timeout,
         |status| {
-            println!(
-                "    {}/{} replicas ready",
+            reporter.set_message(&format!(
+                "k8s-rollout: {}/{} replicas ready",
                 status.ready_replicas, status.desired_replicas
-            );
+            ));
         },
     )
     .await?;
+    out.step_ok("k8s-rollout");
+
+    // Verify the rolled-back service is actually healthy before declaring success.
+    if config.health_check.is_some() {
+        let target_semver =
+            apiforge::utils::parse_version(&target_version).map_err(anyhow::Error::from)?;
+
+        out.step_status("health-check", "verifying service health...");
+        let ctx = apiforge::steps::StepContext {
+            config: config.clone(),
+            dry_run: false,
+            state: std::collections::HashMap::new(),
+            progress: Some(out.progress_reporter()),
+        };
+
+        use apiforge::steps::Step;
+        let step = apiforge::steps::health::HealthCheckStep::new(target_semver);
+        match step.execute(&ctx).await {
+            Ok(output) => out.step_done("health-check", &output),
+            Err(e) => {
+                let safe = apiforge::utils::sanitize_message(&e.to_string());
+                out.step_fail("health-check", &safe);
+                anyhow::bail!(
+                    "Rollback to {} applied, but the health check did not pass: {}",
+                    target_version,
+                    safe
+                );
+            }
+        }
+    }
 
     println!(
         "\n{}",
@@ -532,13 +697,115 @@ async fn cmd_rollback(config_path: &str, args: apiforge::cli::RollbackArgs) -> a
     Ok(())
 }
 
+/// Auto-detect the rollback target.
+///
+/// Sources, in order: successful non-dry-run releases from the audit store,
+/// then semver git tags. Anchored on the currently deployed version read from
+/// the Kubernetes deployment image (skipped in dry-run so previews work
+/// without cluster access).
+async fn detect_rollback_target(
+    config: &Config,
+    dry_run: bool,
+) -> anyhow::Result<(String, Option<String>, &'static str)> {
+    // Currently deployed version (best effort — cluster may be unreachable).
+    let current: Option<semver::Version> = if dry_run {
+        None
+    } else {
+        match apiforge::integrations::kubernetes::K8sClient::new(&config.kubernetes.context).await {
+            Ok(k8s) => k8s
+                .get_deployment(&config.kubernetes.namespace, &config.kubernetes.deployment)
+                .await
+                .ok()
+                .and_then(|d| {
+                    d.spec
+                        .as_ref()
+                        .and_then(|s| s.template.spec.as_ref())
+                        .and_then(|s| s.containers.first())
+                        .and_then(|c| c.image.as_deref())
+                        .and_then(apiforge::utils::version_from_image)
+                }),
+            Err(_) => None,
+        }
+    };
+
+    // Successful, non-dry-run releases from the audit store (newest first).
+    let mut successful: Vec<semver::Version> = Vec::new();
+    let audit_dir = std::path::Path::new(".apiforge/audit");
+    if audit_dir.exists() {
+        if let Ok(store) = apiforge::audit::AuditStore::open(audit_dir) {
+            if let Ok(records) = store.list(usize::MAX) {
+                successful = records
+                    .iter()
+                    .filter(|r| r.status == apiforge::audit::ReleaseStatus::Success && !r.dry_run)
+                    .filter_map(|r| semver::Version::parse(r.version.trim_start_matches('v')).ok())
+                    .collect();
+            }
+        }
+    }
+
+    // Git tags as fallback (already sorted newest-first by list_tags).
+    let tags: Vec<semver::Version> = apiforge::integrations::git::GitRepo::open()
+        .ok()
+        .and_then(|repo| {
+            repo.list_tags(&config.git.tag_format.replace("{version}", "*"))
+                .ok()
+        })
+        .map(|tags| {
+            tags.iter()
+                .filter_map(|t| semver::Version::parse(t.trim_start_matches('v')).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let source = if !successful.is_empty() {
+        "release history"
+    } else {
+        "git tags"
+    };
+
+    let target = apiforge::utils::select_rollback_target(current.as_ref(), &successful, &tags)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Could not auto-detect a rollback target: no older successful release or tag found. \
+                 Specify the version explicitly with --to <version>."
+            )
+        })?;
+
+    Ok((target.to_string(), current.map(|v| v.to_string()), source))
+}
+
 async fn cmd_history(args: apiforge::cli::HistoryArgs) -> anyhow::Result<()> {
     use colored::Colorize;
     use comfy_table::{ContentArrangement, Table};
 
-    let store = apiforge::audit::AuditStore::open(std::path::Path::new(".apiforge/audit"))?;
-    let records = store.list(args.limit)?;
+    // Don't create the audit store just to read it — a missing directory
+    // simply means no releases have been recorded yet.
+    let audit_dir = std::path::Path::new(".apiforge/audit");
+    if !audit_dir.exists() {
+        println!("No release history found.");
+        println!("Run 'apiforge release patch' to create your first release.");
+        return Ok(());
+    }
+
+    let store = apiforge::audit::AuditStore::open(audit_dir)?;
+    // Fetch broadly, filter by status, then apply the limit — filtering after
+    // limiting would silently return fewer rows than requested.
+    let all_records = store.list(usize::MAX)?;
     // store will be dropped at end of scope, triggering flush
+
+    let records: Vec<_> = all_records
+        .into_iter()
+        .filter(|record| match args.filter.as_deref() {
+            Some("success") => record.status == apiforge::audit::ReleaseStatus::Success,
+            // Rolled-back releases are failed releases that were recovered.
+            Some("failed") => matches!(
+                record.status,
+                apiforge::audit::ReleaseStatus::Failed | apiforge::audit::ReleaseStatus::RolledBack
+            ),
+            _ => true,
+        })
+        .take(args.limit)
+        .collect();
 
     if records.is_empty() {
         println!("No release history found.");
@@ -562,18 +829,6 @@ async fn cmd_history(args: apiforge::cli::HistoryArgs) -> anyhow::Result<()> {
             apiforge::audit::ReleaseStatus::Failed => "✗ failed".red().to_string(),
             apiforge::audit::ReleaseStatus::RolledBack => "⟲ rolled back".yellow().to_string(),
         };
-
-        // Filter by status if requested
-        if let Some(ref filter) = args.filter {
-            let matches = match filter.as_str() {
-                "success" => record.status == apiforge::audit::ReleaseStatus::Success,
-                "failed" => record.status == apiforge::audit::ReleaseStatus::Failed,
-                _ => true,
-            };
-            if !matches {
-                continue;
-            }
-        }
 
         let dry_run_marker = if record.dry_run { " (dry-run)" } else { "" };
 
@@ -912,7 +1167,7 @@ async fn cmd_config_validate(
                                 } else {
                                     Some(format!(
                                         "Slack webhook URL should start with https://hooks.slack.com (got: {})",
-                                        &slack.webhook_url[..slack.webhook_url.len().min(30)]
+                                        slack.webhook_url.chars().take(30).collect::<String>()
                                     ))
                                 },
                             ));

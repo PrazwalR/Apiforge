@@ -11,20 +11,21 @@
 ## Table of Contents
 
 1. [What Apiforge does](#what-apiforge-does)
-2. [Installation](#installation)
-3. [Quick start](#quick-start)
-4. [CLI reference](#cli-reference)
-5. [Release pipeline behavior](#release-pipeline-behavior)
-6. [Rollback semantics](#rollback-semantics)
-7. [Configuration reference (`apiforge.toml`)](#configuration-reference-apiforgetoml)
-8. [Template variables](#template-variables)
-9. [CI/CD integration](#cicd-integration)
-10. [Security and reliability model](#security-and-reliability-model)
-11. [Developer guide](#developer-guide)
-12. [Troubleshooting](#troubleshooting)
-13. [Known limitations](#known-limitations)
-14. [Contributing](#contributing)
-15. [License](#license)
+2. [Core concepts](#core-concepts)
+3. [Installation](#installation)
+4. [Quick start](#quick-start)
+5. [CLI reference](#cli-reference)
+6. [Release pipeline behavior](#release-pipeline-behavior)
+7. [Rollback semantics](#rollback-semantics)
+8. [Configuration reference (`apiforge.toml`)](#configuration-reference-apiforgetoml)
+9. [Template variables](#template-variables)
+10. [CI/CD integration](#cicd-integration)
+11. [Security and reliability model](#security-and-reliability-model)
+12. [Developer guide](#developer-guide)
+13. [Troubleshooting](#troubleshooting)
+14. [Known limitations](#known-limitations)
+15. [Contributing](#contributing)
+16. [License](#license)
 
 ---
 
@@ -44,6 +45,76 @@ Apiforge automates a full release path for API services:
 10. Automatic rollback of completed steps when a later step fails.
 
 The goal is to make releases **repeatable, reviewable, and recoverable**.
+
+Every run also:
+
+- streams **live progress** (spinners with Docker build output, rollout replica counts, health-check attempts) on interactive terminals, degrading to plain lines in CI;
+- records an **audit entry** with per-step results, total duration, and final status (`success`, `failed`, `rolled_back`);
+- sends **notifications** (Slack and/or generic webhook) on success *and* failure, honoring `notify_on`.
+
+---
+
+## Core concepts
+
+### Steps
+
+Everything the pipeline does is a **step** — a unit implementing one contract
+(`src/steps/mod.rs`):
+
+| Method | Purpose |
+|---|---|
+| `validate()` | Pre-flight checks before anything runs (tooling, auth, state) |
+| `execute()` | The real work |
+| `dry_run()` | Simulation with rich previews (file diffs, image tags, layer estimates) |
+| `rollback()` | Undo a previously successful execution (optional; default no-op) |
+
+Concrete steps: `git-preflight`, `version-bump`, `changelog`, `git-commit`,
+`git-tag`, `git-push`, `docker-build`, `docker-push`, `k8s-update`,
+`k8s-rollout`, `github-release`, `health-check`, plus Slack/webhook notifiers.
+
+### Orchestrator
+
+The orchestrator (`src/orchestrator/`) runs `validate()` for **all** steps
+first (fail fast before any mutation), then executes steps in order, timing
+each. On failure it rolls back completed steps in **reverse order**, then
+returns a `RunReport` carrying every step's outcome — including the failed
+one — so audit records and JSON output reflect what actually happened.
+
+### Automatic rollback
+
+Each step knows how to undo itself. The version bump restores the original
+file bytes (preserving any unrelated edits), the commit soft-resets, tags are
+deleted locally and remotely, the Kubernetes deployment reverts to its
+previous ReplicaSet revision, and a created GitHub release is deleted.
+Pushed commits are deliberately **not** force-rewritten — see
+[Rollback semantics](#rollback-semantics).
+
+### Smart rollback targeting
+
+`apiforge rollback` without `--to` picks the newest version **older than what
+is currently deployed** (read from the deployment's image tag), preferring
+successful releases from the audit history and falling back to semver git
+tags. After the rollout it re-runs the configured health check.
+
+### Audit store
+
+Release history lives in an embedded [sled](https://github.com/spacejam/sled)
+database under `.apiforge/audit` (git-ignored; never trips the clean-tree
+check). Records are capped, compactable, and queryable via
+`apiforge history` — including failed and rolled-back releases.
+
+### Dry-run
+
+`--dry-run` simulates every step with no side effects: no audit record, no
+notifications, no `.apiforge/` directory, working tree untouched. Previews
+include version-file diffs, resolved image tags, and changelog content.
+
+### Environment resolution
+
+`${VAR}` references in secret-bearing config fields (GitHub token/repository,
+notification URLs/headers/bodies, health-check URL) are resolved when the
+config loads. A missing variable fails immediately, naming the variable —
+instead of surfacing later as an opaque auth error mid-release.
 
 ---
 
@@ -150,7 +221,8 @@ Global flags:
 
 ### `apiforge init`
 
-Initializes a new config file.
+Initializes a new config file and adds `.apiforge/` (the local audit store)
+to `.gitignore`.
 
 ```bash
 apiforge init [--name my-service] [--force]
@@ -194,24 +266,35 @@ Flags:
 | `--skip-github` | Skip GitHub release step |
 | `--skip-notify` | Skip post-release notification dispatch |
 | `--no-changelog` | Skip changelog step even if enabled in config |
-| `--output text|json` | Output mode |
+| `--output text|json` | Output mode (`json` emits only the JSON document on stdout — plan/progress go to stderr, so it pipes cleanly into `jq`) |
 | `-y, --yes` | Skip confirmation prompt |
 
 ### `apiforge rollback`
 
-Rolls Kubernetes deployment image back to a target version.
+Rolls the Kubernetes deployment image back to a target version, then verifies
+the configured health check (if any).
 
 ```bash
-apiforge rollback --to v1.2.3
-apiforge rollback --to v1.2.3 --dry-run
+apiforge rollback                  # auto-detects the target version
+apiforge rollback --dry-run        # preview, no cluster access needed
+apiforge rollback --to v1.2.3     # explicit target
+apiforge rollback --yes            # skip confirmation prompt
 ```
+
+Auto-detection picks the newest version older than the currently deployed one
+(read from the deployment's image tag), using successful releases from the
+audit history first and semver git tags as a fallback. If no older candidate
+exists, the command fails with guidance to pass `--to`.
 
 ### `apiforge history`
 
-Reads audit records from `.apiforge/audit`.
+Reads audit records from `.apiforge/audit`. Each record carries per-step
+results, total duration, and final status. The `failed` filter includes
+rolled-back releases (failures that were recovered automatically).
 
 ```bash
 apiforge history --limit 50 --filter success --output text
+apiforge history --filter failed
 apiforge history --output json
 ```
 
@@ -242,7 +325,15 @@ When you run `apiforge release <bump>`, step order is:
 11. `github-release` *(if configured and not skipped)*
 12. `health-check` *(if configured)*
 
-On success, Apiforge can send notification(s) and records a release audit entry.
+After the pipeline finishes, Apiforge sends configured notifications (Slack and/or
+generic webhook, honoring `notify_on` for success/failure) and records a release
+audit entry with per-step results, total duration, and final status
+(`success`, `failed`, or `rolled_back`). Dry-runs send no notifications and are
+not recorded.
+
+Environment variable references like `${GITHUB_TOKEN}` in `apiforge.toml`
+(GitHub token/repository, notification URLs/bodies/headers, health-check URL)
+are resolved at config load; a missing variable fails fast with its name.
 
 ---
 
@@ -613,8 +704,9 @@ kubectl -n <namespace> logs <pod>
 
 ## Known limitations
 
-- `apiforge rollback` currently requires explicit `--to <version>`; automatic rollback-target detection is not implemented yet.
 - Git push rollback intentionally avoids force-rewriting remote commit history; it removes release tags instead.
+- Rollback auto-detection needs either local audit history or semver git tags; on a machine that has neither, pass `--to <version>` explicitly.
+- Multi-environment config profiles (e.g. staging vs production overlays) are not yet supported — use separate config files with `--config`.
 
 ---
 

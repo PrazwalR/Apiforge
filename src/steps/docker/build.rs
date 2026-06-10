@@ -132,6 +132,7 @@ impl Step for DockerBuildStep {
         let image_id = docker
             .build_image(&config, |msg| {
                 tracing::debug!("{}", msg);
+                ctx.report_progress(&format!("docker-build: {}", msg));
             })
             .await?;
 

@@ -45,10 +45,9 @@ impl HealthCheckStep {
             HttpMethod::PUT => client.put(&url),
         };
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| ApiForgeError::StepFailed(format!("Health check request failed: {}", e)))?;
+        let response = request.send().await.map_err(|e| {
+            ApiForgeError::StepFailed(format!("Health check request failed: {}", e))
+        })?;
 
         // Check status code
         if response.status().as_u16() != health_config.expected_status {
@@ -121,6 +120,12 @@ impl Step for HealthCheckStep {
         loop {
             attempts += 1;
             tracing::debug!("Health check attempt {}", attempts);
+            ctx.report_progress(&format!(
+                "health-check: attempt {} ({}s elapsed of {}s budget)",
+                attempts,
+                start.elapsed().as_secs(),
+                health_config.timeout
+            ));
 
             match self.check_health(ctx).await {
                 Ok(true) => {

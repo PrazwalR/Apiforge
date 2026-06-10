@@ -160,7 +160,8 @@ impl Step for DockerPushStep {
 
         let mut pushed_tags = Vec::new();
 
-        for tag in &tags {
+        let total_tags = tags.len();
+        for (idx, tag) in tags.iter().enumerate() {
             let config = PushConfig {
                 image: full_image_name.clone(),
                 tag: tag.clone(),
@@ -171,6 +172,13 @@ impl Step for DockerPushStep {
             docker
                 .push_image(&config, |msg| {
                     tracing::debug!("{}", msg);
+                    ctx.report_progress(&format!(
+                        "docker-push: tag {}/{} ({}): {}",
+                        idx + 1,
+                        total_tags,
+                        tag,
+                        msg
+                    ));
                 })
                 .await?;
 

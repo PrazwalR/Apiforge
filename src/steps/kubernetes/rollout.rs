@@ -68,13 +68,25 @@ impl Step for K8sRolloutStep {
                         status.ready_replicas,
                         status.desired_replicas
                     );
+                    ctx.report_progress(&format!(
+                        "k8s-rollout: {}/{} replicas ready ({} updated, {} available)",
+                        status.ready_replicas,
+                        status.desired_replicas,
+                        status.updated_replicas,
+                        status.available_replicas
+                    ));
                 },
             )
             .await?;
 
-        // Check minimum ready percent
-        let ready_percent =
-            (status.ready_replicas as f64 / status.desired_replicas as f64 * 100.0) as u8;
+        // Check minimum ready percent. A deployment scaled to 0 replicas has
+        // nothing to roll out, so treat it as fully ready instead of
+        // dividing by zero (NaN casts to 0 and would always fail the check).
+        let ready_percent = if status.desired_replicas == 0 {
+            100
+        } else {
+            (status.ready_replicas as f64 / status.desired_replicas as f64 * 100.0) as u8
+        };
 
         if ready_percent < ctx.config.kubernetes.min_ready_percent {
             return Err(crate::error::K8sError::RolloutFailed(format!(
@@ -101,27 +113,14 @@ impl Step for K8sRolloutStep {
         )))
     }
 
-    async fn rollback(&self, ctx: &StepContext) -> Result<()> {
-        let k8s = K8sClient::new(&ctx.config.kubernetes.context).await?;
-
-        tracing::info!(
-            "Rolling back deployment {} to previous revision",
-            ctx.config.kubernetes.deployment
-        );
-
-        // Actually perform the rollback using the K8s API
-        k8s.rollback_deployment(
-            &ctx.config.kubernetes.namespace,
-            &ctx.config.kubernetes.deployment,
-            None, // Roll back to previous revision
-        )
-        .await?;
-
-        tracing::info!(
-            "Successfully rolled back deployment {}",
-            ctx.config.kubernetes.deployment
-        );
-
+    async fn rollback(&self, _ctx: &StepContext) -> Result<()> {
+        // Intentionally a no-op: this step only *waits* for a rollout, it does
+        // not change cluster state. The deployment image change is owned by
+        // K8sUpdateStep, whose rollback reverts to the previous revision.
+        // If both steps rolled back, the orchestrator's reverse-order rollback
+        // would call `rollback_deployment(previous)` twice, landing the
+        // deployment two revisions back (N-2) instead of one.
+        tracing::debug!("k8s-rollout rollback is a no-op; k8s-update owns the revision revert");
         Ok(())
     }
 }

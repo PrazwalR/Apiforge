@@ -2,10 +2,35 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::config::Config;
-use crate::error::Result;
+use crate::error::{ApiForgeError, Result};
 use crate::output::OutputManager;
-use crate::steps::{Step, StepContext, StepOutput};
+use crate::steps::{Step, StepContext, StepOutput, StepStatus};
 use crate::utils::sanitize_message;
+
+/// Outcome of a full pipeline run, including partial progress on failure.
+///
+/// `steps` contains one entry per attempted step (name + output), including
+/// a `Failed` entry for the step that aborted the run, so callers can render
+/// accurate summaries and audit records for both success and failure paths.
+pub struct RunReport {
+    pub steps: Vec<(String, StepOutput)>,
+    pub error: Option<ApiForgeError>,
+    pub rolled_back: bool,
+}
+
+impl RunReport {
+    pub fn success(&self) -> bool {
+        self.error.is_none()
+    }
+
+    /// Consume the report, returning step outputs on success or the error.
+    pub fn into_result(self) -> Result<Vec<StepOutput>> {
+        match self.error {
+            Some(e) => Err(e),
+            None => Ok(self.steps.into_iter().map(|(_, out)| out).collect()),
+        }
+    }
+}
 
 pub struct ReleaseOrchestrator {
     steps: Vec<Box<dyn Step>>,
@@ -30,6 +55,13 @@ impl ReleaseOrchestrator {
     /// Enable or disable automatic rollback on step failure.
     pub fn with_auto_rollback(mut self, enabled: bool) -> Self {
         self.auto_rollback = enabled;
+        self
+    }
+
+    /// Route human-readable progress output to stderr, keeping stdout clean
+    /// for machine-readable output modes such as `--output json`.
+    pub fn with_stderr_output(mut self) -> Self {
+        self.output = OutputManager::stderr();
         self
     }
 
@@ -80,23 +112,32 @@ impl ReleaseOrchestrator {
         }
     }
 
-    /// Execute the configured step pipeline and return per-step outputs.
+    /// Execute the configured step pipeline and return a full run report.
     ///
     /// In normal mode, failures trigger rollback of already completed steps
-    /// when `auto_rollback` is enabled.
-    pub async fn run(&self) -> Result<Vec<StepOutput>> {
+    /// when `auto_rollback` is enabled. The report always carries per-step
+    /// outputs (including the failed step), the error if any, and whether
+    /// rollback was performed — callers decide how to surface it.
+    pub async fn run(&self) -> RunReport {
         let ctx = StepContext {
             config: self.config.clone(),
             dry_run: self.dry_run,
             state: HashMap::new(),
+            progress: Some(self.output.progress_reporter()),
         };
 
-        self.preflight(&ctx).await?;
+        if let Err(e) = self.preflight(&ctx).await {
+            return RunReport {
+                steps: Vec::new(),
+                error: Some(e),
+                rolled_back: false,
+            };
+        }
 
         let mode = if self.dry_run { "Dry-run" } else { "Executing" };
         self.output.section(&format!("{} release pipeline", mode));
 
-        let mut outputs = Vec::new();
+        let mut outputs: Vec<(String, StepOutput)> = Vec::new();
         let mut completed_indices: Vec<usize> = Vec::new();
 
         for (idx, step) in self.steps.iter().enumerate() {
@@ -115,14 +156,25 @@ impl ReleaseOrchestrator {
                 Ok(mut out) => {
                     out.duration_ms = elapsed.as_millis() as u64;
                     self.output.step_done(step.name(), &out);
-                    outputs.push(out);
+                    outputs.push((step.name().to_string(), out));
                     completed_indices.push(idx);
                 }
                 Err(e) => {
                     let safe_error = sanitize_message(&e.to_string());
                     self.output.step_fail(step.name(), &safe_error);
 
+                    outputs.push((
+                        step.name().to_string(),
+                        StepOutput {
+                            status: StepStatus::Failed,
+                            message: safe_error,
+                            duration_ms: elapsed.as_millis() as u64,
+                            dry_run_details: None,
+                        },
+                    ));
+
                     // Perform automatic rollback if enabled and not in dry-run mode
+                    let mut rolled_back = false;
                     if self.auto_rollback && !self.dry_run && !completed_indices.is_empty() {
                         self.output.blank_line();
                         self.output.warn(&format!(
@@ -131,15 +183,24 @@ impl ReleaseOrchestrator {
                             completed_indices.len()
                         ));
                         self.rollback_steps(&ctx, &completed_indices).await;
+                        rolled_back = true;
                     }
 
-                    return Err(e);
+                    return RunReport {
+                        steps: outputs,
+                        error: Some(e),
+                        rolled_back,
+                    };
                 }
             }
         }
 
         self.output.blank_line();
-        Ok(outputs)
+        RunReport {
+            steps: outputs,
+            error: None,
+            rolled_back: false,
+        }
     }
 }
 
@@ -270,8 +331,11 @@ mod tests {
         orchestrator.add_step(Box::new(MockStep::new("step-a", false, events.clone())));
         orchestrator.add_step(Box::new(MockStep::new("step-b", false, events.clone())));
 
-        let outputs = orchestrator.run().await.unwrap();
+        let report = orchestrator.run().await;
+        assert!(report.success());
+        assert!(!report.rolled_back);
 
+        let outputs = report.into_result().unwrap();
         assert_eq!(outputs.len(), 2);
         assert!(outputs
             .iter()
@@ -290,8 +354,14 @@ mod tests {
         orchestrator.add_step(Box::new(MockStep::new("step-b", false, events.clone())));
         orchestrator.add_step(Box::new(MockStep::new("step-c", true, events.clone())));
 
-        let result = orchestrator.run().await;
-        assert!(result.is_err());
+        let report = orchestrator.run().await;
+        assert!(report.error.is_some());
+        assert!(report.rolled_back);
+
+        // Report includes the failed step so audit/history can record it.
+        assert_eq!(report.steps.len(), 3);
+        assert_eq!(report.steps[2].0, "step-c");
+        assert_eq!(report.steps[2].1.status, crate::steps::StepStatus::Failed);
 
         assert_eq!(
             events.lock().unwrap().clone(),
@@ -313,8 +383,9 @@ mod tests {
         orchestrator.add_step(Box::new(MockStep::new("step-a", false, events.clone())));
         orchestrator.add_step(Box::new(MockStep::new("step-b", true, events.clone())));
 
-        let result = orchestrator.run().await;
-        assert!(result.is_err());
+        let report = orchestrator.run().await;
+        assert!(report.error.is_some());
+        assert!(!report.rolled_back);
 
         assert_eq!(
             events.lock().unwrap().clone(),
@@ -329,8 +400,10 @@ mod tests {
         orchestrator.add_step(Box::new(MockStep::new("step-a", false, events.clone())));
         orchestrator.add_step(Box::new(MockStep::new("step-b", false, events.clone())));
 
-        let outputs = orchestrator.run().await.unwrap();
+        let report = orchestrator.run().await;
+        assert!(report.success());
 
+        let outputs = report.into_result().unwrap();
         assert_eq!(outputs.len(), 2);
         assert_eq!(
             events.lock().unwrap().clone(),
