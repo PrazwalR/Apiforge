@@ -242,7 +242,13 @@ async fn cmd_release(config_path: &str, args: apiforge::cli::ReleaseArgs) -> any
     use dialoguer::Confirm;
 
     let path = PathBuf::from(config_path);
-    let config = Config::from_file(&path)?;
+    let mut config = Config::from_file(&path)?;
+    // Resolve ${ssm:/path} secrets from AWS Parameter Store (no-op when
+    // unused). Skipped in dry-run so previews never need AWS credentials.
+    if !args.dry_run {
+        config.resolve_ssm_parameters().await?;
+    }
+    let config = config;
 
     let bump_type = args.bump.parse::<apiforge::utils::BumpType>()?;
 
@@ -298,17 +304,21 @@ async fn cmd_release(config_path: &str, args: apiforge::cli::ReleaseArgs) -> any
         let _ = writeln!(plan, "  9. Wait for rollout");
     }
 
+    if !args.skip_cloudfront && config.cloudfront.is_some() {
+        let _ = writeln!(plan, "  10. Invalidate CloudFront cache");
+    }
+
     let github_release_enabled = config
         .github
         .as_ref()
         .map(|g| g.create_release)
         .unwrap_or(false);
     if !args.skip_github && github_release_enabled {
-        let _ = writeln!(plan, "  10. Create GitHub release");
+        let _ = writeln!(plan, "  11. Create GitHub release");
     }
 
     if config.health_check.is_some() {
-        let _ = writeln!(plan, "  11. Verify service health");
+        let _ = writeln!(plan, "  12. Verify service health");
     }
 
     if json_mode {
@@ -378,6 +388,13 @@ async fn cmd_release(config_path: &str, args: apiforge::cli::ReleaseArgs) -> any
             new_version.clone(),
         )));
         orchestrator.add_step(Box::new(apiforge::steps::kubernetes::K8sRolloutStep::new()));
+    }
+
+    // CloudFront cache invalidation (after the new version is serving)
+    if !args.skip_cloudfront && config.cloudfront.is_some() {
+        orchestrator.add_step(Box::new(
+            apiforge::steps::cloudfront::CloudFrontInvalidateStep::new(),
+        ));
     }
 
     // GitHub release (honors the create_release config flag)
@@ -560,7 +577,13 @@ async fn cmd_rollback(config_path: &str, args: apiforge::cli::RollbackArgs) -> a
     use dialoguer::Confirm;
 
     let path = PathBuf::from(config_path);
-    let config = Config::from_file(&path)?;
+    let mut config = Config::from_file(&path)?;
+    // Resolve ${ssm:/path} secrets from AWS Parameter Store (no-op when
+    // unused). Skipped in dry-run so previews never need AWS credentials.
+    if !args.dry_run {
+        config.resolve_ssm_parameters().await?;
+    }
+    let config = config;
 
     // Resolve the target version: explicit --to wins, otherwise auto-detect
     // from release history / git tags anchored on the deployed version.
@@ -1157,8 +1180,11 @@ async fn cmd_config_validate(
                     // Check 12: Notifications configuration (if present)
                     if let Some(ref notifications) = config.notifications {
                         if let Some(ref slack) = notifications.slack {
+                            // ${ssm:...} placeholders resolve at release time;
+                            // the URL-shape check only applies to literal values.
                             let webhook_valid = !slack.webhook_url.is_empty()
-                                && slack.webhook_url.starts_with("https://hooks.slack.com");
+                                && (slack.webhook_url.starts_with("https://hooks.slack.com")
+                                    || slack.webhook_url.contains("${ssm:"));
                             checks.push((
                                 "Slack webhook URL format valid".to_string(),
                                 webhook_valid,

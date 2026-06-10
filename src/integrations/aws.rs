@@ -1,8 +1,10 @@
 use crate::error::{AwsError, Result};
 use crate::utils::{with_retry, RetryConfig, RetryableError};
 use aws_config::BehaviorVersion;
+use aws_sdk_cloudfront::Client as CloudFrontClient;
 use aws_sdk_ecr::error::SdkError;
 use aws_sdk_ecr::Client as EcrClient;
+use aws_sdk_ssm::Client as SsmClient;
 use aws_sdk_sts::Client as StsClient;
 use base64::Engine;
 use bollard::auth::DockerCredentials;
@@ -50,6 +52,8 @@ impl From<AwsRetryableError> for crate::error::ApiForgeError {
 pub struct AwsClient {
     ecr: EcrClient,
     sts: StsClient,
+    ssm: SsmClient,
+    cloudfront: CloudFrontClient,
     region: String,
     retry_config: RetryConfig,
 }
@@ -61,15 +65,7 @@ impl AwsClient {
             .load()
             .await;
 
-        let ecr = EcrClient::new(&config);
-        let sts = StsClient::new(&config);
-
-        Ok(Self {
-            ecr,
-            sts,
-            region: region.to_string(),
-            retry_config: RetryConfig::default(),
-        })
+        Ok(Self::from_sdk_config(&config, region))
     }
 
     pub async fn with_profile(region: &str, profile: &str) -> Result<Self> {
@@ -79,15 +75,115 @@ impl AwsClient {
             .load()
             .await;
 
-        let ecr = EcrClient::new(&config);
-        let sts = StsClient::new(&config);
+        Ok(Self::from_sdk_config(&config, region))
+    }
 
-        Ok(Self {
-            ecr,
-            sts,
+    fn from_sdk_config(config: &aws_config::SdkConfig, region: &str) -> Self {
+        Self {
+            ecr: EcrClient::new(config),
+            sts: StsClient::new(config),
+            ssm: SsmClient::new(config),
+            cloudfront: CloudFrontClient::new(config),
             region: region.to_string(),
             retry_config: RetryConfig::default(),
+        }
+    }
+
+    /// Fetch (and decrypt) an SSM parameter value by name/path.
+    pub async fn get_ssm_parameter(&self, name: &str) -> Result<String> {
+        let ssm = self.ssm.clone();
+        let name = name.to_string();
+        let retry_config = self.retry_config.clone();
+
+        let result = with_retry(&retry_config, "AWS get_ssm_parameter", || {
+            let ssm = ssm.clone();
+            let name = name.clone();
+            async move {
+                let response = ssm
+                    .get_parameter()
+                    .name(&name)
+                    .with_decryption(true)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        let msg = e.to_string();
+                        if msg.contains("ParameterNotFound") {
+                            AwsRetryableError(AwsError::SdkError(format!(
+                                "SSM parameter '{}' not found",
+                                name
+                            )))
+                        } else {
+                            AwsRetryableError(AwsError::SdkError(msg))
+                        }
+                    })?;
+
+                response
+                    .parameter()
+                    .and_then(|p| p.value())
+                    .map(|v| v.to_string())
+                    .ok_or_else(|| {
+                        AwsRetryableError(AwsError::SdkError(format!(
+                            "SSM parameter '{}' has no value",
+                            name
+                        )))
+                    })
+            }
         })
+        .await?;
+
+        Ok(result)
+    }
+
+    /// Create a CloudFront invalidation for the given paths.
+    /// Returns the invalidation ID; completion is asynchronous on AWS's side.
+    pub async fn create_cloudfront_invalidation(
+        &self,
+        distribution_id: &str,
+        paths: &[String],
+    ) -> Result<String> {
+        let cloudfront = self.cloudfront.clone();
+        let distribution_id = distribution_id.to_string();
+        let paths = paths.to_vec();
+        let retry_config = self.retry_config.clone();
+
+        let result = with_retry(&retry_config, "AWS create_cloudfront_invalidation", || {
+            let cloudfront = cloudfront.clone();
+            let distribution_id = distribution_id.clone();
+            let paths = paths.clone();
+            async move {
+                let cf_paths = aws_sdk_cloudfront::types::Paths::builder()
+                    .quantity(paths.len() as i32)
+                    .set_items(Some(paths.clone()))
+                    .build()
+                    .map_err(|e| AwsRetryableError(AwsError::SdkError(e.to_string())))?;
+
+                let batch = aws_sdk_cloudfront::types::InvalidationBatch::builder()
+                    .paths(cf_paths)
+                    .caller_reference(uuid::Uuid::new_v4().to_string())
+                    .build()
+                    .map_err(|e| AwsRetryableError(AwsError::SdkError(e.to_string())))?;
+
+                let response = cloudfront
+                    .create_invalidation()
+                    .distribution_id(&distribution_id)
+                    .invalidation_batch(batch)
+                    .send()
+                    .await
+                    .map_err(|e| AwsRetryableError(AwsError::SdkError(e.to_string())))?;
+
+                response
+                    .invalidation()
+                    .map(|inv| inv.id().to_string())
+                    .ok_or_else(|| {
+                        AwsRetryableError(AwsError::SdkError(
+                            "No invalidation in response".to_string(),
+                        ))
+                    })
+            }
+        })
+        .await?;
+
+        Ok(result)
     }
 
     pub async fn get_caller_identity(&self) -> Result<(String, String)> {

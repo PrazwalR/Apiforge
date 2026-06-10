@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-06-10
+
+### Added
+- **SSM secret resolution**: `${ssm:/path/to/param}` references in secret-bearing config fields (GitHub token, notification URLs/headers/bodies, health-check URL) resolve from AWS SSM Parameter Store with decryption at release time. No AWS credentials needed when unused or in `--dry-run`.
+- **CloudFront invalidation step**: new optional `[cloudfront]` config (`distribution_id`, `paths` defaulting to `/*`) adds a `cloudfront-invalidate` step after the Kubernetes rollout; `--skip-cloudfront` flag to bypass.
+- `aws-sdk-ssm` and `aws-sdk-cloudfront` dependencies now power real features instead of being unused.
+
 ## [0.3.0] - 2026-06-10
 
 ### Added

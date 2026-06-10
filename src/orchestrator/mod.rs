@@ -318,6 +318,7 @@ mod tests {
                 region: "us-east-1".to_string(),
                 profile: None,
             },
+            cloudfront: None,
             github: None,
             notifications: None,
             health_check: None,

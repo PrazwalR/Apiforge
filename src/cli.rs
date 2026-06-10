@@ -73,6 +73,10 @@ pub struct ReleaseArgs {
     #[arg(long)]
     pub skip_k8s: bool,
 
+    /// Skip CloudFront cache invalidation
+    #[arg(long)]
+    pub skip_cloudfront: bool,
+
     /// Skip GitHub Release creation
     #[arg(long)]
     pub skip_github: bool,

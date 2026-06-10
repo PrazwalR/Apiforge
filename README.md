@@ -109,12 +109,34 @@ check). Records are capped, compactable, and queryable via
 notifications, no `.apiforge/` directory, working tree untouched. Previews
 include version-file diffs, resolved image tags, and changelog content.
 
-### Environment resolution
+### Environment and secret resolution
 
 `${VAR}` references in secret-bearing config fields (GitHub token/repository,
 notification URLs/headers/bodies, health-check URL) are resolved when the
 config loads. A missing variable fails immediately, naming the variable —
 instead of surfacing later as an opaque auth error mid-release.
+
+The same fields also support **AWS SSM Parameter Store** references:
+
+```toml
+[github]
+token = "${ssm:/myapp/github-token}"
+```
+
+Parameters are fetched (with decryption) at release time using the standard
+AWS credential chain. Projects without `${ssm:...}` references never touch
+AWS, and `--dry-run` never requires AWS credentials.
+
+### CloudFront invalidation
+
+With a `[cloudfront]` section configured, a `cloudfront-invalidate` step runs
+after the Kubernetes rollout so clients stop receiving stale cached responses:
+
+```toml
+[cloudfront]
+distribution_id = "E1ABCD23EFGH45"
+paths = ["/api/*"]   # defaults to ["/*"]
+```
 
 ---
 
@@ -263,6 +285,7 @@ Flags:
 | `--dry-run` | Simulate pipeline steps without mutating systems |
 | `--skip-docker` | Skip Docker build and push steps |
 | `--skip-k8s` | Skip Kubernetes update and rollout wait |
+| `--skip-cloudfront` | Skip CloudFront cache invalidation |
 | `--skip-github` | Skip GitHub release step |
 | `--skip-notify` | Skip post-release notification dispatch |
 | `--no-changelog` | Skip changelog step even if enabled in config |
@@ -322,8 +345,9 @@ When you run `apiforge release <bump>`, step order is:
 8. `docker-push` *(if not skipped)*
 9. `k8s-update` *(if not skipped)*
 10. `k8s-rollout` *(if not skipped)*
-11. `github-release` *(if configured and not skipped)*
-12. `health-check` *(if configured)*
+11. `cloudfront-invalidate` *(if configured and not skipped)*
+12. `github-release` *(if configured and not skipped)*
+13. `health-check` *(if configured)*
 
 After the pipeline finishes, Apiforge sends configured notifications (Slack and/or
 generic webhook, honoring `notify_on` for success/failure) and records a release
@@ -486,8 +510,15 @@ Docker tag placeholders supported by validation/runtime:
 
 | Key | Type | Required | Notes |
 |---|---|---|---|
-| `region` | string | yes for ECR | Required when `docker.registry = "aws_ecr"` |
+| `region` | string | yes for ECR/CloudFront/SSM | Required when `docker.registry = "aws_ecr"`, `[cloudfront]` is set, or `${ssm:...}` references are used |
 | `profile` | string | no | Optional AWS profile |
+
+#### `[cloudfront]` *(optional)*
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `distribution_id` | string | none | CloudFront distribution to invalidate after rollout |
+| `paths` | array<string> | `["/*"]` | Paths to invalidate; each must start with `/` |
 
 #### `[github]` *(optional)*
 

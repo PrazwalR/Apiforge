@@ -126,6 +126,7 @@ impl std::fmt::Display for StepStatus {
     }
 }
 
+pub mod cloudfront;
 pub mod docker;
 pub mod git;
 pub mod github;

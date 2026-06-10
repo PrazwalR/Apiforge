@@ -1,6 +1,26 @@
+use once_cell::sync::Lazy;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+
+/// Matches `${ssm:/path/to/param}` references in config values.
+static SSM_PATTERN: Lazy<Regex> = Lazy::new(|| Regex::new(r"\$\{ssm:([^}]+)\}").unwrap());
+
+/// Replace every `${ssm:...}` reference in `input` with the parameter value
+/// fetched from SSM Parameter Store.
+async fn resolve_ssm_refs(
+    aws: &crate::integrations::aws::AwsClient,
+    input: &str,
+) -> crate::error::Result<String> {
+    let mut result = input.to_string();
+    for cap in SSM_PATTERN.captures_iter(input) {
+        let param_name = &cap[1];
+        let value = aws.get_ssm_parameter(param_name).await?;
+        result = result.replace(&format!("${{ssm:{}}}", param_name), &value);
+    }
+    Ok(result)
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 /// Root configuration loaded from `apiforge.toml`.
@@ -10,6 +30,8 @@ pub struct Config {
     pub docker: DockerConfig,
     pub kubernetes: KubernetesConfig,
     pub aws: AwsConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloudfront: Option<CloudFrontConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github: Option<GitHubConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -117,6 +139,20 @@ pub struct AwsConfig {
     pub region: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+/// CloudFront cache invalidation after a successful deploy.
+pub struct CloudFrontConfig {
+    /// CloudFront distribution ID (e.g. `E1ABCD23EFGH45`).
+    pub distribution_id: String,
+    /// Paths to invalidate (defaults to everything).
+    #[serde(default = "default_cloudfront_paths")]
+    pub paths: Vec<String>,
+}
+
+fn default_cloudfront_paths() -> Vec<String> {
+    vec!["/*".to_string()]
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -314,6 +350,76 @@ impl Config {
         Ok(())
     }
 
+    /// Whether any secret-bearing field contains an `${ssm:/path}` reference.
+    /// Used to avoid constructing an AWS client (and requiring credentials)
+    /// for projects that don't use SSM at all.
+    pub fn has_ssm_references(&self) -> bool {
+        let mut fields: Vec<&str> = Vec::new();
+        if let Some(ref github) = self.github {
+            fields.push(&github.token);
+        }
+        if let Some(ref notifications) = self.notifications {
+            if let Some(ref slack) = notifications.slack {
+                fields.push(&slack.webhook_url);
+            }
+            if let Some(ref webhook) = notifications.webhook {
+                fields.push(&webhook.url);
+                fields.push(&webhook.body);
+                if let Some(ref headers) = webhook.headers {
+                    fields.extend(headers.values().map(|v| v.as_str()));
+                }
+            }
+        }
+        if let Some(ref hc) = self.health_check {
+            fields.push(&hc.url);
+        }
+        fields.iter().any(|f| SSM_PATTERN.is_match(f))
+    }
+
+    /// Resolve `${ssm:/path/to/param}` references in secret-bearing fields
+    /// via AWS SSM Parameter Store (with decryption). No-op when the config
+    /// contains no SSM references. Call after loading, before using secrets.
+    pub async fn resolve_ssm_parameters(&mut self) -> crate::error::Result<()> {
+        if !self.has_ssm_references() {
+            return Ok(());
+        }
+
+        if self.aws.region.is_empty() {
+            return Err(crate::error::ApiForgeError::Config(
+                "aws.region is required to resolve ${ssm:...} references".to_string(),
+            ));
+        }
+
+        let aws = if let Some(ref profile) = self.aws.profile {
+            crate::integrations::aws::AwsClient::with_profile(&self.aws.region, profile).await?
+        } else {
+            crate::integrations::aws::AwsClient::new(&self.aws.region).await?
+        };
+
+        if let Some(ref mut github) = self.github {
+            github.token = resolve_ssm_refs(&aws, &github.token).await?;
+        }
+        if let Some(ref mut notifications) = self.notifications {
+            if let Some(ref mut slack) = notifications.slack {
+                slack.webhook_url = resolve_ssm_refs(&aws, &slack.webhook_url).await?;
+            }
+            if let Some(ref mut webhook) = notifications.webhook {
+                webhook.url = resolve_ssm_refs(&aws, &webhook.url).await?;
+                webhook.body = resolve_ssm_refs(&aws, &webhook.body).await?;
+                if let Some(ref mut headers) = webhook.headers {
+                    for value in headers.values_mut() {
+                        *value = resolve_ssm_refs(&aws, value).await?;
+                    }
+                }
+            }
+        }
+        if let Some(ref mut hc) = self.health_check {
+            hc.url = resolve_ssm_refs(&aws, &hc.url).await?;
+        }
+
+        Ok(())
+    }
+
     pub fn validate(&self) -> crate::error::Result<()> {
         // Git validations
         if !self.git.tag_format.contains("{version}") {
@@ -389,6 +495,33 @@ impl Config {
             return Err(crate::error::ApiForgeError::Config(
                 "aws.region is required when using ECR registry".to_string(),
             ));
+        }
+
+        // CloudFront validations
+        if let Some(ref cf) = self.cloudfront {
+            if cf.distribution_id.is_empty() {
+                return Err(crate::error::ApiForgeError::Config(
+                    "cloudfront.distribution_id cannot be empty".to_string(),
+                ));
+            }
+            if cf.paths.is_empty() {
+                return Err(crate::error::ApiForgeError::Config(
+                    "cloudfront.paths must have at least one path".to_string(),
+                ));
+            }
+            for path in &cf.paths {
+                if !path.starts_with('/') {
+                    return Err(crate::error::ApiForgeError::Config(format!(
+                        "cloudfront path '{}' must start with '/'",
+                        path
+                    )));
+                }
+            }
+            if self.aws.region.is_empty() {
+                return Err(crate::error::ApiForgeError::Config(
+                    "aws.region is required when using CloudFront invalidation".to_string(),
+                ));
+            }
         }
 
         // Docker tag format validation
@@ -579,5 +712,92 @@ region = "us-east-1"
     fn test_validate_rejects_unknown_tag_placeholder() {
         let file = write_config(&base_config("").replace("{version}\"]", "{unknown}\"]"));
         assert!(Config::from_file(&file.path().to_path_buf()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod aws_feature_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_config(content: &str) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+        file
+    }
+
+    fn base_config(extra: &str) -> String {
+        format!(
+            r#"[project]
+name = "test"
+language = "rust"
+
+[git]
+main_branch = "main"
+tag_format = "v{{version}}"
+commit_message = "release"
+
+[docker]
+registry = "ghcr"
+repository = "test"
+tags = ["{{version}}"]
+
+[kubernetes]
+context = "prod"
+namespace = "default"
+deployment = "test"
+manifest_path = "k8s/deployment.yaml"
+image_field = "0"
+
+[aws]
+region = "us-east-1"
+{extra}"#
+        )
+    }
+
+    #[test]
+    fn test_cloudfront_config_parses_with_default_paths() {
+        let file = write_config(&base_config(
+            "\n[cloudfront]\ndistribution_id = \"E1ABCD23EFGH45\"\n",
+        ));
+        let config = Config::from_file(&file.path().to_path_buf()).unwrap();
+        let cf = config.cloudfront.unwrap();
+        assert_eq!(cf.distribution_id, "E1ABCD23EFGH45");
+        assert_eq!(cf.paths, vec!["/*".to_string()]);
+    }
+
+    #[test]
+    fn test_cloudfront_rejects_empty_distribution() {
+        let file = write_config(&base_config("\n[cloudfront]\ndistribution_id = \"\"\n"));
+        assert!(Config::from_file(&file.path().to_path_buf()).is_err());
+    }
+
+    #[test]
+    fn test_cloudfront_rejects_relative_paths() {
+        let file = write_config(&base_config(
+            "\n[cloudfront]\ndistribution_id = \"E1\"\npaths = [\"api/*\"]\n",
+        ));
+        assert!(Config::from_file(&file.path().to_path_buf()).is_err());
+    }
+
+    #[test]
+    fn test_ssm_reference_detection() {
+        let file = write_config(&base_config(
+            "\n[github]\nrepository = \"o/r\"\ntoken = \"${ssm:/apiforge/github-token}\"\n",
+        ));
+        let config = Config::from_file(&file.path().to_path_buf()).unwrap();
+        assert!(config.has_ssm_references());
+        // env-var resolution must NOT consume the ssm reference
+        assert_eq!(
+            config.github.as_ref().unwrap().token,
+            "${ssm:/apiforge/github-token}"
+        );
+    }
+
+    #[test]
+    fn test_no_ssm_references_in_plain_config() {
+        let file = write_config(&base_config(""));
+        let config = Config::from_file(&file.path().to_path_buf()).unwrap();
+        assert!(!config.has_ssm_references());
     }
 }
