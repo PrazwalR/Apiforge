@@ -113,8 +113,21 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Publish to crates.io
-        run: cargo publish --locked --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Publish to crates.io (skips if version already published)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set +e
+          output=$(cargo publish --locked 2>&1)
+          status=$?
+          echo "$output"
+          if [ $status -ne 0 ]; then
+            if echo "$output" | grep -q "already exists"; then
+              echo "Version already on crates.io — treating as success (manual publish happened first)."
+              exit 0
+            fi
+            exit $status
+          fi
 
   # Create GitHub Release with binaries
   github-release:
