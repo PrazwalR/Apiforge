@@ -17,4 +17,9 @@ ignore = [
     "RUSTSEC-2026-0098", # rustls-webpki (name constraints for URI names)
     "RUSTSEC-2026-0099", # rustls-webpki (wildcard name constraints)
     "RUSTSEC-2026-0104", # rustls-webpki (CRL parsing panic)
+    # git2 0.20.x unsoundness in APIs apiforge does not use (we call find_remote/
+    # push/fetch/tag/commit, never Remote::list() or BlameHunk-derived Signatures).
+    # No patched release exists on the 0.20.x line.
+    "RUSTSEC-2026-0183", # git2 (UB in Remote::list())
+    "RUSTSEC-2026-0184", # git2 (UB in Signature from a buffer-created BlameHunk)
 ]

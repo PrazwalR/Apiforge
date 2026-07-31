@@ -962,7 +962,7 @@ async fn cmd_status(config_path: &str) -> anyhow::Result<()> {
             println!("  Latest tag:  {}", tag.green());
         }
         if let Ok(sha) = repo.current_commit_sha() {
-            println!("  HEAD:        {}", &sha[..8].dimmed());
+            println!("  HEAD:        {}", sha[..8].dimmed());
         }
     }
 
