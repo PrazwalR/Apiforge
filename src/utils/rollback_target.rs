@@ -22,17 +22,21 @@ use semver::Version;
 ///   the current version.
 /// * Without one: the second-newest candidate (the newest is assumed to be
 ///   what is deployed).
+///
+/// Release history is preferred, but if it yields no usable target (e.g. the
+/// only recorded release is the one currently deployed) selection falls back
+/// to git tags rather than giving up — tags often predate apiforge adoption.
 pub fn select_rollback_target(
     current: Option<&Version>,
     successful_releases: &[Version],
     tags: &[Version],
 ) -> Option<Version> {
-    let candidates: &[Version] = if successful_releases.is_empty() {
-        tags
-    } else {
-        successful_releases
-    };
+    find_older_candidate(current, successful_releases)
+        .or_else(|| find_older_candidate(current, tags))
+}
 
+/// Pick the rollback target from a single, newest-first candidate list.
+fn find_older_candidate(current: Option<&Version>, candidates: &[Version]) -> Option<Version> {
     match current {
         Some(cur) => candidates.iter().find(|v| *v < cur).cloned(),
         None => candidates.get(1).cloned(),
@@ -87,6 +91,26 @@ mod tests {
         let tags = [v("0.9.0"), v("0.8.0")];
         let target = select_rollback_target(Some(&v("0.9.0")), &[], &tags);
         assert_eq!(target, Some(v("0.8.0")));
+    }
+
+    #[test]
+    fn falls_back_to_tags_when_history_has_no_older_candidate() {
+        // Audit history exists but its only entry is the deployed version;
+        // an older git tag predating apiforge adoption should still win.
+        let releases = [v("2.0.0")];
+        let tags = [v("2.0.0"), v("1.9.0"), v("1.8.0")];
+        let target = select_rollback_target(Some(&v("2.0.0")), &releases, &tags);
+        assert_eq!(target, Some(v("1.9.0")));
+    }
+
+    #[test]
+    fn falls_back_to_tags_without_current_when_history_too_short() {
+        // Only one recorded release and no known current version: the
+        // second-newest tag is a better answer than failing outright.
+        let releases = [v("2.0.0")];
+        let tags = [v("2.0.0"), v("1.9.0")];
+        let target = select_rollback_target(None, &releases, &tags);
+        assert_eq!(target, Some(v("1.9.0")));
     }
 
     #[test]

@@ -44,11 +44,15 @@ async fn cmd_init(args: apiforge::cli::InitArgs) -> anyhow::Result<()> {
         anyhow::bail!("apiforge.toml already exists. Use --force to overwrite.");
     }
 
+    // Detect the project language from files in the working directory so the
+    // generated config points at the right version file out of the box.
+    let language = detect_project_language();
+
     // Generate a default config
     let default_config = format!(
         r#"[project]
 name = "{name}"
-language = "rust"
+language = "{language}"
 
 [git]
 main_branch = "main"
@@ -56,18 +60,21 @@ tag_format = "v{{version}}"
 changelog = true
 commit_message = "chore: release v{{{{ version }}}}"
 remote = "origin"
-require_clean = true
-require_main_branch = true
+# First-run friendly: set both to true to block releases from a dirty tree
+# or a non-main branch once your workflow is settled.
+require_clean = false
+require_main_branch = false
 fetch_timeout_secs = 60
 push_timeout_secs = 120
 operation_timeout_secs = 30
 
 [docker]
-registry = "aws_ecr"
+# docker_hub needs no extra CLI. Switch to aws_ecr / ghcr / custom as needed.
+registry = "docker_hub"
 repository = "{name}"
 dockerfile = "Dockerfile"
 context = "."
-tags = ["{{version}}", "latest"]
+tags = ["{{version}}", "latest", "{{git_sha}}"]
 
 [kubernetes]
 context = "production"
@@ -80,6 +87,15 @@ min_ready_percent = 100
 
 [aws]
 region = "us-east-1"
+
+# Health check: run after rollout to confirm the service is actually up.
+# Point url at your real endpoint before running a non-dry-run release.
+[health_check]
+url = "https://{name}.example.com/health"
+method = "GET"
+expected_status = 200
+timeout = 60
+interval = 5
 
 # Optional: GitHub release configuration
 # [github]
@@ -94,15 +110,9 @@ region = "us-east-1"
 # webhook_url = "${{SLACK_WEBHOOK_URL}}"
 # message = "{{{{ status_emoji }}}} Release {{{{ version }}}} of {{{{ project }}}}: {{{{ status }}}}"
 # notify_on = "both"
-
-# Optional: Health check
-# [health_check]
-# url = "https://api.example.com/health"
-# expected_status = 200
-# timeout = 60
-# interval = 5
 "#,
-        name = name
+        name = name,
+        language = language
     );
 
     std::fs::write(&config_path, default_config)?;
@@ -128,6 +138,25 @@ region = "us-east-1"
     println!("  3. Run 'apiforge release patch --dry-run' to preview a release");
 
     Ok(())
+}
+
+/// Detect the project language from marker files in the working directory.
+/// Falls back to "rust" when nothing recognizable is present.
+fn detect_project_language() -> &'static str {
+    let markers: [(&str, &str); 6] = [
+        ("package.json", "node"),
+        ("Cargo.toml", "rust"),
+        ("pyproject.toml", "python"),
+        ("setup.py", "python"),
+        ("go.mod", "go"),
+        ("pom.xml", "java"),
+    ];
+    for (file, lang) in markers {
+        if PathBuf::from(file).exists() {
+            return lang;
+        }
+    }
+    "rust"
 }
 
 async fn cmd_doctor(config_path: &str) -> anyhow::Result<()> {
@@ -284,28 +313,34 @@ async fn cmd_release(config_path: &str, args: apiforge::cli::ReleaseArgs) -> any
     }
     let _ = writeln!(plan);
 
-    // Show what will happen
+    // Show what will happen. Number the steps dynamically so skipped stages
+    // (--skip-docker, no changelog, etc.) don't leave gaps in the sequence.
     let _ = writeln!(plan, "{}", "  Steps to execute:".dimmed());
-    let _ = writeln!(plan, "  1. Validate git repository state");
-    let _ = writeln!(plan, "  2. Bump version in {}", version_file);
+    let mut step_no = 0u32;
+    let mut next = || {
+        step_no += 1;
+        step_no
+    };
+    let _ = writeln!(plan, "  {}. Validate git repository state", next());
+    let _ = writeln!(plan, "  {}. Bump version in {}", next(), version_file);
     if config.git.changelog && !args.no_changelog {
-        let _ = writeln!(plan, "  3. Generate changelog");
+        let _ = writeln!(plan, "  {}. Generate changelog", next());
     }
-    let _ = writeln!(plan, "  4. Commit and tag");
-    let _ = writeln!(plan, "  5. Push to remote");
+    let _ = writeln!(plan, "  {}. Commit and tag", next());
+    let _ = writeln!(plan, "  {}. Push to remote", next());
 
     if !args.skip_docker {
-        let _ = writeln!(plan, "  6. Build Docker image");
-        let _ = writeln!(plan, "  7. Push to {:?}", config.docker.registry);
+        let _ = writeln!(plan, "  {}. Build Docker image", next());
+        let _ = writeln!(plan, "  {}. Push to {:?}", next(), config.docker.registry);
     }
 
     if !args.skip_k8s {
-        let _ = writeln!(plan, "  8. Update Kubernetes deployment");
-        let _ = writeln!(plan, "  9. Wait for rollout");
+        let _ = writeln!(plan, "  {}. Update Kubernetes deployment", next());
+        let _ = writeln!(plan, "  {}. Wait for rollout", next());
     }
 
     if !args.skip_cloudfront && config.cloudfront.is_some() {
-        let _ = writeln!(plan, "  10. Invalidate CloudFront cache");
+        let _ = writeln!(plan, "  {}. Invalidate CloudFront cache", next());
     }
 
     let github_release_enabled = config
@@ -314,11 +349,11 @@ async fn cmd_release(config_path: &str, args: apiforge::cli::ReleaseArgs) -> any
         .map(|g| g.create_release)
         .unwrap_or(false);
     if !args.skip_github && github_release_enabled {
-        let _ = writeln!(plan, "  11. Create GitHub release");
+        let _ = writeln!(plan, "  {}. Create GitHub release", next());
     }
 
     if config.health_check.is_some() {
-        let _ = writeln!(plan, "  12. Verify service health");
+        let _ = writeln!(plan, "  {}. Verify service health", next());
     }
 
     if json_mode {
@@ -627,88 +662,120 @@ async fn cmd_rollback(config_path: &str, args: apiforge::cli::RollbackArgs) -> a
         }
     }
 
-    let out = apiforge::output::OutputManager::new();
-    out.section("Executing rollback");
+    // Run the rollback inside an async block so a mid-rollback failure is
+    // captured as a value (not early-returned) and we can still fire the
+    // configured notifications for it before propagating the error.
+    let rollback_result: anyhow::Result<()> = async {
+        let out = apiforge::output::OutputManager::new();
+        out.section("Executing rollback");
 
-    // Perform Kubernetes rollback
-    let k8s =
-        apiforge::integrations::kubernetes::K8sClient::new(&config.kubernetes.context).await?;
+        // Perform Kubernetes rollback
+        let k8s =
+            apiforge::integrations::kubernetes::K8sClient::new(&config.kubernetes.context).await?;
 
-    // Build the full image name with target version
-    let image_base = match config.docker.registry {
-        apiforge::config::DockerRegistry::AwsEcr => {
-            let aws = if let Some(ref profile) = config.aws.profile {
-                apiforge::integrations::aws::AwsClient::with_profile(&config.aws.region, profile)
+        // Build the full image name with target version
+        let image_base = match config.docker.registry {
+            apiforge::config::DockerRegistry::AwsEcr => {
+                let aws = if let Some(ref profile) = config.aws.profile {
+                    apiforge::integrations::aws::AwsClient::with_profile(
+                        &config.aws.region,
+                        profile,
+                    )
                     .await?
-            } else {
-                apiforge::integrations::aws::AwsClient::new(&config.aws.region).await?
-            };
-            let (account_id, _) = aws.get_caller_identity().await?;
-            let registry_url = aws.get_ecr_registry_url(&account_id);
-            format!("{}/{}", registry_url, config.docker.repository)
-        }
-        apiforge::config::DockerRegistry::Ghcr => {
-            format!("ghcr.io/{}", config.docker.repository)
-        }
-        _ => config.docker.repository.clone(),
-    };
-
-    let target_image = format!("{}:{}", image_base, target_version.trim_start_matches('v'));
-
-    out.step_status("k8s-update", &format!("setting image {}...", target_image));
-    k8s.update_deployment_image(
-        &config.kubernetes.namespace,
-        &config.kubernetes.deployment,
-        &config.kubernetes.image_field,
-        &target_image,
-    )
-    .await?;
-    out.step_ok("k8s-update");
-
-    out.step_status("k8s-rollout", "waiting for rollout...");
-    let reporter = out.progress_reporter();
-    k8s.wait_for_rollout(
-        &config.kubernetes.namespace,
-        &config.kubernetes.deployment,
-        config.kubernetes.rollout_timeout,
-        |status| {
-            reporter.set_message(&format!(
-                "k8s-rollout: {}/{} replicas ready",
-                status.ready_replicas, status.desired_replicas
-            ));
-        },
-    )
-    .await?;
-    out.step_ok("k8s-rollout");
-
-    // Verify the rolled-back service is actually healthy before declaring success.
-    if config.health_check.is_some() {
-        let target_semver =
-            apiforge::utils::parse_version(&target_version).map_err(anyhow::Error::from)?;
-
-        out.step_status("health-check", "verifying service health...");
-        let ctx = apiforge::steps::StepContext {
-            config: config.clone(),
-            dry_run: false,
-            state: std::collections::HashMap::new(),
-            progress: Some(out.progress_reporter()),
+                } else {
+                    apiforge::integrations::aws::AwsClient::new(&config.aws.region).await?
+                };
+                let (account_id, _) = aws.get_caller_identity().await?;
+                let registry_url = aws.get_ecr_registry_url(&account_id);
+                format!("{}/{}", registry_url, config.docker.repository)
+            }
+            apiforge::config::DockerRegistry::Ghcr => {
+                format!("ghcr.io/{}", config.docker.repository)
+            }
+            _ => config.docker.repository.clone(),
         };
 
-        use apiforge::steps::Step;
-        let step = apiforge::steps::health::HealthCheckStep::new(target_semver);
-        match step.execute(&ctx).await {
-            Ok(output) => out.step_done("health-check", &output),
-            Err(e) => {
-                let safe = apiforge::utils::sanitize_message(&e.to_string());
-                out.step_fail("health-check", &safe);
-                anyhow::bail!(
-                    "Rollback to {} applied, but the health check did not pass: {}",
-                    target_version,
-                    safe
-                );
+        let target_image = format!("{}:{}", image_base, target_version.trim_start_matches('v'));
+
+        out.step_status("k8s-update", &format!("setting image {}...", target_image));
+        k8s.update_deployment_image(
+            &config.kubernetes.namespace,
+            &config.kubernetes.deployment,
+            &config.kubernetes.image_field,
+            &target_image,
+        )
+        .await?;
+        out.step_ok("k8s-update");
+
+        out.step_status("k8s-rollout", "waiting for rollout...");
+        let reporter = out.progress_reporter();
+        k8s.wait_for_rollout(
+            &config.kubernetes.namespace,
+            &config.kubernetes.deployment,
+            config.kubernetes.rollout_timeout,
+            |status| {
+                reporter.set_message(&format!(
+                    "k8s-rollout: {}/{} replicas ready",
+                    status.ready_replicas, status.desired_replicas
+                ));
+            },
+        )
+        .await?;
+        out.step_ok("k8s-rollout");
+
+        // Verify the rolled-back service is actually healthy before declaring success.
+        if config.health_check.is_some() {
+            let target_semver =
+                apiforge::utils::parse_version(&target_version).map_err(anyhow::Error::from)?;
+
+            out.step_status("health-check", "verifying service health...");
+            let ctx = apiforge::steps::StepContext {
+                config: config.clone(),
+                dry_run: false,
+                state: std::collections::HashMap::new(),
+                progress: Some(out.progress_reporter()),
+            };
+
+            use apiforge::steps::Step;
+            let step = apiforge::steps::health::HealthCheckStep::new(target_semver);
+            match step.execute(&ctx).await {
+                Ok(output) => out.step_done("health-check", &output),
+                Err(e) => {
+                    let safe = apiforge::utils::sanitize_message(&e.to_string());
+                    out.step_fail("health-check", &safe);
+                    anyhow::bail!(
+                        "Rollback to {} applied, but the health check did not pass: {}",
+                        target_version,
+                        safe
+                    );
+                }
             }
         }
+
+        Ok(())
     }
+    .await;
+
+    // Notify on the rollback outcome unless suppressed. The Slack/webhook
+    // steps apply their own notify_on filtering, matching release behavior.
+    if !args.skip_notify && config.notifications.is_some() {
+        match apiforge::utils::parse_version(&target_version) {
+            Ok(version) => {
+                let success = rollback_result.is_ok();
+                let error_message = rollback_result
+                    .as_ref()
+                    .err()
+                    .map(|e| apiforge::utils::sanitize_message(&e.to_string()));
+                send_notifications(&config, &version, success, error_message).await;
+            }
+            Err(_) => tracing::warn!(
+                "Skipping rollback notification: '{}' is not a valid semver version",
+                target_version
+            ),
+        }
+    }
+
+    rollback_result?;
 
     println!(
         "\n{}",
@@ -775,16 +842,10 @@ async fn detect_rollback_target(
         })
         .map(|tags| {
             tags.iter()
-                .filter_map(|t| semver::Version::parse(t.trim_start_matches('v')).ok())
+                .filter_map(|t| apiforge::utils::parse_tag_version(t))
                 .collect()
         })
         .unwrap_or_default();
-
-    let source = if !successful.is_empty() {
-        "release history"
-    } else {
-        "git tags"
-    };
 
     let target = apiforge::utils::select_rollback_target(current.as_ref(), &successful, &tags)
         .ok_or_else(|| {
@@ -793,6 +854,14 @@ async fn detect_rollback_target(
                  Specify the version explicitly with --to <version>."
             )
         })?;
+
+    // Label the source by where the chosen target actually came from, since
+    // selection falls back from release history to git tags when needed.
+    let source = if successful.contains(&target) {
+        "release history"
+    } else {
+        "git tags"
+    };
 
     Ok((target.to_string(), current.map(|v| v.to_string()), source))
 }

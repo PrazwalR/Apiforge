@@ -116,6 +116,27 @@ impl Step for WebhookNotifyStep {
     }
 
     async fn execute(&self, ctx: &StepContext) -> Result<StepOutput> {
+        let webhook_config = ctx
+            .config
+            .notifications
+            .as_ref()
+            .and_then(|n| n.webhook.as_ref())
+            .ok_or_else(|| ApiForgeError::Config("Webhook configuration missing".to_string()))?;
+
+        // Respect notify_on so webhooks match Slack's behavior and the
+        // documented contract (fire on success, failure, or both).
+        let should_notify = match webhook_config.notify_on {
+            crate::config::NotifyOn::Success => self.success,
+            crate::config::NotifyOn::Failure => !self.success,
+            crate::config::NotifyOn::Both => true,
+        };
+
+        if !should_notify {
+            return Ok(StepOutput::skipped(
+                "Notification not configured for this status",
+            ));
+        }
+
         self.send_webhook(ctx).await?;
         Ok(StepOutput::ok("Webhook notification sent"))
     }

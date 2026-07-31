@@ -195,6 +195,8 @@ pub struct WebhookConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub headers: Option<HashMap<String, String>>,
     pub body: String,
+    #[serde(default = "default_notify_on")]
+    pub notify_on: NotifyOn,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

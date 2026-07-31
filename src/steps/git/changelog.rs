@@ -245,7 +245,22 @@ impl Step for ChangelogStep {
         let rel_path = path.strip_prefix(repo.root_path()).map_err(|_| {
             crate::error::ApiForgeError::Config("Invalid changelog path".to_string())
         })?;
-        repo.checkout_file(rel_path)?;
+
+        if repo.path_in_head(rel_path) {
+            // The changelog existed before this release: restore its prior
+            // content from HEAD (which the git-commit rollback already reset
+            // to the parent).
+            repo.checkout_file(rel_path)?;
+        } else {
+            // First release created CHANGELOG.md from scratch — checkout can't
+            // remove an untracked file, so delete it and drop any staged entry
+            // to leave the tree exactly as it was before the release.
+            let _ = fs::remove_file(&path);
+            if let Err(e) = repo.unstage_path(rel_path) {
+                tracing::debug!("Could not unstage changelog: {}", e);
+            }
+        }
+
         tracing::info!("Rolled back changelog changes");
         Ok(())
     }

@@ -91,16 +91,22 @@ pub fn read_go_version(path: &Path) -> Result<String> {
         }
     }
 
-    // Fallback: try to find version in module path comment
+    // Fallback: find the version recorded as a go.mod comment. Scan the whole
+    // file and keep the LAST semver comment: historically the writer appended
+    // a new comment per release, so older files may carry several and only the
+    // most recent one is authoritative.
     let content = fs::read_to_string(path)?;
+    let mut latest: Option<String> = None;
     for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("// v") || trimmed.starts_with("// ") {
-            let potential = trimmed.trim_start_matches("// ").trim();
+        if let Some(rest) = line.trim().strip_prefix("//") {
+            let potential = rest.trim();
             if semver::Version::parse(potential.trim_start_matches('v')).is_ok() {
-                return Ok(potential.to_string());
+                latest = Some(potential.to_string());
             }
         }
+    }
+    if let Some(version) = latest {
+        return Ok(version);
     }
 
     Err(ApiForgeError::Config(

@@ -72,6 +72,15 @@ impl VersionBumpStep {
         Ok(())
     }
 
+    /// Whether a go.mod line is a bare semver comment (`// 1.2.3` / `// v1.2.3`)
+    /// used as a version marker — as opposed to an ordinary source comment.
+    fn is_go_version_comment(line: &str) -> bool {
+        line.trim()
+            .strip_prefix("//")
+            .map(|rest| semver::Version::parse(rest.trim().trim_start_matches('v')).is_ok())
+            .unwrap_or(false)
+    }
+
     fn write_go_version(path: &PathBuf, new_version: &str) -> Result<()> {
         // Try to write to version.go if it exists
         let version_file = path
@@ -112,9 +121,15 @@ impl VersionBumpStep {
             }
         }
 
-        // Fallback: add a comment to go.mod
+        // Fallback: record the version as a go.mod comment. Strip any existing
+        // semver comments first so repeated releases don't accumulate stale
+        // markers (which read_go_version would otherwise have to disambiguate).
         let content = fs::read_to_string(path)?;
-        let new_content = format!("{}\n// {}\n", content.trim_end(), new_version);
+        let kept: Vec<&str> = content
+            .lines()
+            .filter(|line| !Self::is_go_version_comment(line))
+            .collect();
+        let new_content = format!("{}\n// {}\n", kept.join("\n").trim_end(), new_version);
         fs::write(path, new_content)?;
 
         tracing::warn!("Wrote version to go.mod comment. Consider creating a version.go file for better version management.");
@@ -307,6 +322,19 @@ impl Step for VersionBumpStep {
             if let Some((ref path, ref content)) = *guard {
                 fs::write(path, content)?;
                 tracing::info!("Restored {} from saved original content", path.display());
+
+                // If a prior git-commit rollback soft-reset the release commit,
+                // the bumped version is still staged in the index. Unstage the
+                // version file so the index and working tree agree; otherwise it
+                // shows as both staged (bumped) and unstaged (original) and the
+                // next release's clean-tree preflight would fail.
+                if let Ok(repo) = GitRepo::open() {
+                    if let Ok(rel) = path.strip_prefix(repo.root_path()) {
+                        if let Err(e) = repo.unstage_path(rel) {
+                            tracing::debug!("Could not unstage version file: {}", e);
+                        }
+                    }
+                }
                 true
             } else {
                 false
@@ -429,5 +457,26 @@ go 1.21
         VersionBumpStep::write_go_version(&file.path().to_path_buf(), "1.2.4").unwrap();
         let new_content = fs::read_to_string(file.path()).unwrap();
         assert!(new_content.contains("// 1.2.4"));
+    }
+
+    #[test]
+    fn test_write_go_version_replaces_existing_comment() {
+        // Simulate a go.mod that already carries a version comment from a
+        // prior release. A new bump must replace it, not append a duplicate,
+        // and read must return the newest value.
+        let content = "module github.com/example/app\n\ngo 1.21\n// 1.2.4\n";
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+
+        VersionBumpStep::write_go_version(&file.path().to_path_buf(), "1.2.5").unwrap();
+        let new_content = fs::read_to_string(file.path()).unwrap();
+
+        assert!(new_content.contains("// 1.2.5"));
+        assert!(
+            !new_content.contains("// 1.2.4"),
+            "stale version comment must be removed, got:\n{new_content}"
+        );
+        assert_eq!(new_content.matches("// ").count(), 1, "exactly one marker");
+        assert_eq!(read_go_version(file.path()).unwrap(), "1.2.5");
     }
 }

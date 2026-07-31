@@ -162,14 +162,16 @@ impl GitRepo {
         let mut tag_list: Vec<String> = tags.iter().filter_map(|t| t.map(String::from)).collect();
 
         tag_list.sort_by(|a, b| {
-            let a_ver = semver::Version::parse(a.trim_start_matches('v'));
-            let b_ver = semver::Version::parse(b.trim_start_matches('v'));
+            // Tolerate custom tag prefixes (e.g. `release-1.2.3`) so they sort
+            // by version rather than falling back to lexicographic order.
+            let a_ver = crate::utils::parse_tag_version(a);
+            let b_ver = crate::utils::parse_tag_version(b);
 
             match (a_ver, b_ver) {
-                (Ok(av), Ok(bv)) => bv.cmp(&av),
-                (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-                (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-                (Err(_), Err(_)) => b.cmp(a),
+                (Some(av), Some(bv)) => bv.cmp(&av),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => b.cmp(a),
             }
         });
 
@@ -185,12 +187,14 @@ impl GitRepo {
         let mut tag_list: Vec<String> = tags.iter().filter_map(|t| t.map(String::from)).collect();
 
         tag_list.sort_by(|a, b| {
-            let a_ver = semver::Version::parse(a.trim_start_matches('v'));
-            let b_ver = semver::Version::parse(b.trim_start_matches('v'));
+            let a_ver = crate::utils::parse_tag_version(a);
+            let b_ver = crate::utils::parse_tag_version(b);
 
             match (a_ver, b_ver) {
-                (Ok(av), Ok(bv)) => bv.cmp(&av),
-                _ => b.cmp(a),
+                (Some(av), Some(bv)) => bv.cmp(&av),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => b.cmp(a),
             }
         });
 
@@ -476,6 +480,34 @@ impl GitRepo {
             .map_err(|e| GitError::GitOperation(format!("Failed to checkout file: {}", e)))?;
 
         Ok(())
+    }
+
+    /// Unstage a single path, resetting its index entry to match HEAD while
+    /// leaving the working-tree content untouched (like `git reset -- <path>`).
+    /// No-op on an unborn branch, where there is no HEAD to reset against.
+    pub fn unstage_path(&self, path: &Path) -> Result<()> {
+        let head_commit = match self.repo.head().and_then(|h| h.peel_to_commit()) {
+            Ok(commit) => commit,
+            Err(_) => return Ok(()),
+        };
+
+        self.repo
+            .reset_default(Some(head_commit.as_object()), [path])
+            .map_err(|e| {
+                GitError::GitOperation(format!("Failed to unstage {}: {}", path.display(), e))
+            })?;
+
+        Ok(())
+    }
+
+    /// Whether `path` (repo-relative) exists in the current HEAD commit tree.
+    /// Returns `false` when there is no HEAD or the path is absent.
+    pub fn path_in_head(&self, path: &Path) -> bool {
+        self.repo
+            .head()
+            .and_then(|h| h.peel_to_tree())
+            .and_then(|tree| tree.get_path(path).map(|_| ()))
+            .is_ok()
     }
 
     /// Delete a tag (for rollback)

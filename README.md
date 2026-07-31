@@ -302,12 +302,17 @@ apiforge rollback                  # auto-detects the target version
 apiforge rollback --dry-run        # preview, no cluster access needed
 apiforge rollback --to v1.2.3     # explicit target
 apiforge rollback --yes            # skip confirmation prompt
+apiforge rollback --skip-notify    # don't send notifications
 ```
 
 Auto-detection picks the newest version older than the currently deployed one
 (read from the deployment's image tag), using successful releases from the
-audit history first and semver git tags as a fallback. If no older candidate
-exists, the command fails with guidance to pass `--to`.
+audit history first and semver git tags as a fallback. If neither source yields
+an older candidate, the command fails with guidance to pass `--to`.
+
+When notifications are configured, a rollback dispatches them on both success
+and failure (honoring `notify_on`), just like a release. Pass `--skip-notify`
+to suppress them. Dry-runs never notify.
 
 ### `apiforge history`
 
@@ -439,6 +444,7 @@ notify_on = "both" # success | failure | both
 # method = "POST"
 # headers = { "Authorization" = "Bearer ${WEBHOOK_TOKEN}" }
 # body = "{\"project\":\"{{ project }}\",\"version\":\"{{ version }}\",\"status\":\"{{ status }}\"}"
+# notify_on = "both" # success | failure | both
 
 [health_check]
 url = "https://api.example.com/health"
@@ -484,6 +490,11 @@ interval = 5
 | `context` | string | `.` | Build context path |
 | `tags` | array<string> | none | At least one tag pattern required |
 | `build_args` | table | none | Optional build args |
+
+The build context honors a `.dockerignore` in the context root (comments, `!`
+negation, `*`/`?` and `**` globs). The `.git` directory is always excluded and
+the configured `dockerfile` is always included. Without a `.dockerignore`, the
+full context (minus `.git`) is sent.
 
 Docker tag placeholders supported by validation/runtime:
 
@@ -548,6 +559,7 @@ Webhook:
 | `method` | string | `POST` |
 | `headers` | table | none |
 | `body` | string | none |
+| `notify_on` | enum | `both` |
 
 #### `[health_check]` *(optional)*
 
@@ -738,6 +750,7 @@ kubectl -n <namespace> logs <pod>
 - Git push rollback intentionally avoids force-rewriting remote commit history; it removes release tags instead.
 - Rollback auto-detection needs either local audit history or semver git tags; on a machine that has neither, pass `--to <version>` explicitly.
 - Multi-environment config profiles (e.g. staging vs production overlays) are not yet supported — use separate config files with `--config`.
+- `.dockerignore` re-inclusion (`!pattern`) does not apply to files under an already-excluded directory, which is pruned for speed.
 
 ---
 
